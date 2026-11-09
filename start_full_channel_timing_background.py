@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Start the full-channel timing pipeline detached from the terminal."""
+"""Start pipeline timing detached; explicit velocities limit the conversion."""
 
 from __future__ import annotations
 
@@ -22,7 +22,7 @@ PROFILE_SCRIPT = Path(__file__).with_name("profile_nanten2_pipeline.py")
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="全チャンネル変換＋工程別計測をバックグラウンドで起動します。")
+    parser = argparse.ArgumentParser(description="工程別計測をバックグラウンドで起動。速度指定時は帯域限定、未指定時は全チャンネル変換。")
     parser.add_argument("--job-directory", type=Path,
                         help="ログ・PID・実行結果をまとめる新規ディレクトリ。")
     parser.add_argument("pipeline_args", nargs=argparse.REMAINDER,
@@ -68,7 +68,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         log = job / "run.log"
         command = [sys.executable, "-u", str(PROFILE_SCRIPT),
                    "--run-directory", str(work), "--timing-output-dir", "timing", "--", *forwarded]
+        conversion_mode = "velocity" if options.velocity_range is not None else "full"
         metadata = {"status": "prepared", "created_at_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
+                    "conversion_mode": conversion_mode, "velocity_range_kms": options.velocity_range,
+                    "conversion_workers": options.conversion_workers,
                     "working_directory": str(source), "command": command,
                     "log": str(log), "timing_json": str(work / "timing/timing.json")}
         launch = job / "launch.json"
@@ -87,7 +90,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         (job / "process.pid").write_text(f"{process.pid}\n", encoding="ascii")
         metadata.update({"status": "launched", "pid": process.pid, "process_group_id": process.pid})
         launch.write_text(json.dumps(metadata, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        print(f"Started full-channel timing. PID: {process.pid}")
+        print(f"Started {conversion_mode} conversion timing. PID: {process.pid}")
+        print(f"Conversion workers: {options.conversion_workers}")
         print(f"Job directory: {job}")
         print(f"Log: {log}")
         print(f"Follow: tail -f {shlex.quote(str(log))}")

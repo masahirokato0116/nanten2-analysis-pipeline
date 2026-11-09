@@ -13,19 +13,24 @@ from __future__ import annotations
 
 import argparse
 import ast
+import datetime as dt
 import hashlib
 import json
+import math
 import os
 import re
 import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
+import threading
 import time
 import uuid
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Final, Mapping, Sequence
+from typing import Any, Callable, Final, Mapping, Sequence
 
 try:
     import tomllib
@@ -35,7 +40,7 @@ except ModuleNotFoundError:  # pragma: no cover - Python 3.10以下
 
 CONFIG_FILENAME: Final = "12co-NANTEN2-multi_260331TO.conf"
 OUTPUT_DIRECTORY: Final = Path("data_test") / "fits_data"
-CONVERTER_WRAPPER_REVISION: Final = "2026-08-15-atomic-conversion-batch-v24"
+CONVERTER_WRAPPER_REVISION: Final = "2026-10-26-parallel-if-conversion-v28"
 CONVERSION_PLAN_SCHEMA_VERSION: Final = 2
 CONVERTER_EXECUTABLE: Final = "necst_v4_sdfits_converter"
 SPECTRAL_INSPECTION_PROGRESS_INTERVAL_SECONDS: Final = 30.0
@@ -117,6 +122,15 @@ CONVERSION_GROUPS: Final = (
 )
 
 
+def positive_conversion_workers(value: object) -> int:
+    if isinstance(value, bool) or not isinstance(value, (str, int)):
+        raise ValueError("conversion workersは1以上の整数で指定してください。")
+    count = int(value)
+    if count < 1:
+        raise ValueError("conversion workersは1以上の整数で指定してください。")
+    return count
+
+
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
@@ -171,6 +185,10 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--conversion-workers", type=positive_conversion_workers, default=1,
+        help="同時に変換するIF数（既定: 1）。同じIFの13CO/C18O共有変換は1枠。",
+    )
+    parser.add_argument(
         "--converter-command",
         default=None,
         help=(
@@ -178,6 +196,14 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
             "'/path/to/python -m necst.necst_v4_sdfits_converter'。"
             "shellは介さず安全に分割し、--converter-runnerより優先します。"
         ),
+    )
+    parser.add_argument(
+        "--velocity-range",
+        nargs=2,
+        type=float,
+        metavar=("MIN_KMS", "MAX_KMS"),
+        default=None,
+        help="指定LSRK速度帯だけをSDFITSへ変換（端の補間用の小さな余白を含む）。configのsliceより優先。",
     )
     parser.add_argument(
         "--plan-only",
@@ -188,6 +214,70 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         ),
     )
     return parser.parse_args(argv)
+
+
+
+def toml_value(value: Any) -> str:
+    """Lossless TOML inline values; only types returned by tomllib are accepted."""
+    if isinstance(value, str):
+        return json.dumps(value, ensure_ascii=False)
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (int, float)):
+        return repr(value)
+    if isinstance(value, (dt.datetime, dt.date, dt.time)):
+        return value.isoformat()
+    if isinstance(value, list):
+        return "[" + ", ".join(toml_value(item) for item in value) + "]"
+    if isinstance(value, dict):
+        return "{" + ", ".join(f"{json.dumps(key, ensure_ascii=False)} = {toml_value(item)}" for key, item in value.items()) + "}"
+    raise TypeError(f"未対応のTOML値: {type(value).__name__}")
+
+
+def config_without_channel_slices(source: bytes) -> tuple[str, list[str]]:
+    import tomllib  # The converter's spectrometer-config mode also requires Python 3.11+.
+    document = tomllib.loads(source.decode("utf-8-sig"))
+    removed = []
+
+    def remove(table: dict[str, Any], label: str) -> None:
+        for key in ("channel_slice", "channel_slice_spec"):
+            if key in table:
+                table.pop(key)
+                removed.append(f"{label}.{key}")
+
+    remove(document, "root")
+    remove(document.get("global", {}), "global")
+    for index, stream in enumerate(document.get("spectrometers", [])):
+        remove(stream, f"spectrometers[{index}]")
+        remove(stream.get("frequency_axis", {}), f"spectrometers[{index}].frequency_axis")
+    encoded = "\n".join(f"{json.dumps(key, ensure_ascii=False)} = {toml_value(value)}" for key, value in document.items()) + "\n"
+    parsed = tomllib.loads(encoded)
+    # Also handles TOML NaN and datetime values when checking the round trip.
+    canonical = lambda value: json.dumps(value, sort_keys=True, default=str, ensure_ascii=False)
+    if canonical(parsed) != canonical(document):
+        raise RuntimeError("速度切り出し用configの再変換で内容が変わりました。")
+    return encoded, removed
+
+
+def slice_channel_count(history: dict[str, str], stream: str, bounds: tuple[float, float], full_count: int) -> int:
+    label = history.get("vlsrk_kms_slice_cli", "")
+    match = re.fullmatch(r"\[\s*([^,]+),\s*([^\]]+)\]", label)
+    if match is None:
+        raise RuntimeError("変換後SDFITSに速度切り出しCLIの履歴がありません。")
+    actual = tuple(float(value) for value in match.groups())
+    if not all(math.isclose(left, right, rel_tol=0.0, abs_tol=1e-9) for left, right in zip(actual, bounds)):
+        raise RuntimeError("変換後SDFITSの速度切り出し範囲が指定と一致しません。")
+    records = [value for key, value in history.items()
+               if key.startswith("vlsrk_slice_") and value.startswith(f"stream={stream};")]
+    if len(records) != 1 or ";ref_mode=ON;" not in records[0]:
+        raise RuntimeError("最初のONを基準にした一意な速度切り出し履歴がありません。")
+    match = re.search(r";bounds=\(\s*(\d+),\s*(\d+)\);", records[0])
+    if match is None:
+        raise RuntimeError("速度切り出し履歴に元チャンネル範囲がありません。")
+    start, stop = map(int, match.groups())
+    if not 0 <= start < stop <= full_count:
+        raise RuntimeError("速度切り出し後のチャンネル範囲が不正です。")
+    return stop - start
 
 
 def resolve_converter_config_path(
@@ -203,6 +293,90 @@ def resolve_converter_config_path(
         if not candidate.is_absolute():
             candidate = working_directory / candidate
     return candidate.resolve()
+
+
+def validated_conversion_velocity_range(values: Sequence[float] | None) -> tuple[float, float] | None:
+    if values is None:
+        return None
+    if (len(values) != 2 or not all(math.isfinite(float(value)) for value in values)
+            or float(values[0]) >= float(values[1])):
+        raise ValueError("--velocity-rangeは有限の MIN < MAX で指定してください。")
+    return float(values[0]), float(values[1])
+
+
+def velocity_slice_config_path(source: Path, output_directory: Path, observation: str) -> Path:
+    encoded, _ = config_without_channel_slices(source.read_bytes())
+    digest = hashlib.sha256(encoded.encode("utf-8")).hexdigest()[:16]
+    return output_directory / f"{observation}-velocity-{digest}.conf"
+
+
+def prepare_velocity_slice_config(source: Path, output_directory: Path, observation: str) -> Path:
+    """Keep the original config and a permanent, content-addressed effective copy."""
+    encoded, _ = config_without_channel_slices(source.read_bytes())
+    target = velocity_slice_config_path(source, output_directory, observation)
+    if target.exists():
+        if target.read_text(encoding="utf-8") != encoded:
+            raise RuntimeError(f"速度切り出し用configの内容が一致しません: {target}")
+    else:
+        staging = target.with_name(f".{target.name}.staging-{uuid.uuid4().hex}")
+        try:
+            staging.write_text(encoded, encoding="utf-8")
+            staging.replace(target)
+        finally:
+            staging.unlink(missing_ok=True)
+    return target
+
+
+def padded_conversion_velocity_range(
+    config_path: Path, group: ConversionGroup, stream_name: str,
+    requested: tuple[float, float],
+) -> tuple[float, float]:
+    """Include native channel quantization and the analyzer's two-channel guard."""
+    if tomllib is None:
+        raise RuntimeError("速度切り出し変換にはPython 3.11以上が必要です。")
+    import analyze_existing_sdfits_test as analyzer
+
+    config = tomllib.loads(config_path.read_text(encoding="utf-8-sig"))
+    stream = next(item for item in config["spectrometers"] if item.get("name") == stream_name)
+    axis = stream["frequency_axis"]
+    nchan = int(axis["nchan"])
+    if "cdelt1_hz" in axis:
+        spacing_hz = abs(float(axis["cdelt1_hz"]))
+    elif "channel_spacing_hz" in axis:
+        spacing_hz = abs(float(axis["channel_spacing_hz"]))
+    else:
+        divisor = nchan if str(axis.get("channel_origin", "edge")) == "edge" else max(nchan - 1, 1)
+        spacing_hz = abs(float(axis["band_stop_hz"]) - float(axis["band_start_hz"])) / divisor
+    rest_hz = (group.restfreq_ghz * 1e9 if group.restfreq_ghz is not None else
+               float(axis["restfreq_hz"]) if "restfreq_hz" in axis else
+               float(axis["restfreq_ghz"]) * 1e9)
+    if not (math.isfinite(spacing_hz) and spacing_hz > 0 and math.isfinite(rest_hz) and rest_hz > 0):
+        raise ValueError(f"速度切り出し用の周波数幅・静止周波数が不正です: {stream_name}")
+    native_step = 299792.458 * spacing_hz / rest_hz
+    output_step = analyzer.LINE_REDUCTION_CONFIG_BY_NAME[group.line_name].velocity_step_kms
+    # Two native channels for center selection/interpolation, two output channels
+    # for the existing edge guard, plus two for output-grid rounding/interpolation.
+    margin = 2 * native_step + (analyzer.AUTO_VELOCITY_EDGE_GUARD_CHANNELS + 2) * output_step
+    return requested[0] - margin, requested[1] + margin
+
+
+def velocity_slice_product_policy(
+    path: Path, *, config_path: Path, line_name: str, stream_name: str,
+    requested: tuple[float, float],
+) -> dict[str, object]:
+    from astropy.io import fits
+
+    group = next(group for group in CONVERSION_GROUPS if group.line_name == line_name)
+    bounds = padded_conversion_velocity_range(config_path, group, stream_name, requested)
+    full_count = load_stream_channel_counts(config_path)[stream_name]
+    with fits.open(path, mode="readonly", memmap=True) as hdul:
+        history = _history_from_hdul(hdul)
+    count = slice_channel_count(history, stream_name, bounds, full_count)
+    return {"requested_velocity_range_kms": list(requested),
+            "conversion_velocity_range_kms": list(bounds),
+            "reference": "first ON per stream", "full_channel_count": full_count,
+            "output_channel_count": count,
+            "history": {key: value for key, value in history.items() if key.startswith("vlsrk_")}}
 
 
 def validate_inputs(data_dir: Path, config_path: Path) -> None:
@@ -489,16 +663,57 @@ def converter_command(
 build_converter_command = converter_command
 
 
+class ConversionProcessControl:
+    """Cancel a batch without leaving converter processes writing into staging."""
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.log_lock = threading.Lock()
+        self.cancelled = False
+        self.processes: set[subprocess.Popen] = set()
+
+    def start(self, command: Sequence[str], **kwargs: Any) -> subprocess.Popen:
+        # Hold the lock across Popen and registration so cancellation cannot miss
+        # a worker that has checked the flag but has not yet launched its child.
+        with self.lock:
+            if self.cancelled:
+                raise RuntimeError("IF変換バッチは中断されています。")
+            process = subprocess.Popen(list(command), **kwargs)
+            self.processes.add(process)
+            return process
+
+    def discard(self, process: subprocess.Popen) -> None:
+        with self.lock:
+            self.processes.discard(process)
+
+    def cancel(self) -> None:
+        with self.lock:
+            self.cancelled = True
+            for process in self.processes:
+                if process.poll() is None:
+                    try:
+                        process.kill()
+                    except ProcessLookupError:
+                        pass
+
+    def emit(self, prefix: str, line: str) -> None:
+        with self.log_lock:
+            print(f"[{prefix}] {line}", end="", flush=True)
+
+
 def run_converter_with_live_log(
     command: Sequence[str],
     *,
     working_directory: Path,
     environment: dict[str, str],
+    process_control: ConversionProcessControl | None = None,
+    log_prefix: str = "converter",
 ) -> str:
     """Run one conversion while both displaying and retaining its log."""
     run_environment = environment.copy()
     run_environment.setdefault("PYTHONUNBUFFERED", "1")
-    process = subprocess.Popen(
+    launch = subprocess.Popen if process_control is None else process_control.start
+    process = launch(
         list(command),
         cwd=working_directory,
         env=run_environment,
@@ -511,13 +726,122 @@ def run_converter_with_live_log(
         raise RuntimeError("変換器の標準出力を取得できません。")
 
     output_lines: list[str] = []
-    for line in process.stdout:
-        print(line, end="", flush=True)
-        output_lines.append(line)
-    returncode = process.wait()
+    try:
+        for line in process.stdout:
+            if process_control is None:
+                print(line, end="", flush=True)
+            else:
+                process_control.emit(log_prefix, line)
+            output_lines.append(line)
+        returncode = process.wait()
+    except BaseException:
+        if process.poll() is None:
+            process.kill()
+        process.wait()
+        raise
+    finally:
+        process.stdout.close()
+        if process_control is not None:
+            process_control.discard(process)
     if returncode != 0:
         raise subprocess.CalledProcessError(returncode, list(command))
     return "".join(output_lines)
+
+
+def run_paired_converter_with_live_log(
+    commands: Sequence[Sequence[str]], *, command_prefix: Sequence[str],
+    data_dir: Path, config_path: Path, working_directory: Path,
+    environment: dict[str, str],
+    process_control: ConversionProcessControl | None = None,
+    log_prefix: str = "converter",
+) -> str:
+    """Keep one IF's raw arrays/common calculations alive for its two lines."""
+    from nanten2_raw_diagnostics import worker_command
+
+    if len(commands) != 2 or any(list(command[:len(command_prefix)]) != list(command_prefix)
+                                 for command in commands):
+        raise ValueError("共有変換には同じ変換器の2コマンドが必要です。")
+    with tempfile.TemporaryDirectory(prefix="nanten2-shared-conversion-") as temporary:
+        root = Path(temporary)
+        requests = root / "products.json"
+        requests.write_text(json.dumps([
+            {"arguments": list(command[len(command_prefix):])} for command in commands
+        ], ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        command = worker_command(command_prefix, raw=data_dir, config=config_path,
+                                 cache=root / "unused", selected_streams=None)
+        return run_converter_with_live_log(
+            [*command, "--convert-pair", str(requests)],
+            working_directory=working_directory, environment=environment,
+            **({"process_control": process_control, "log_prefix": log_prefix}
+               if process_control is not None else {}),
+        )
+
+
+def conversion_jobs(plans: Sequence[dict[str, Any]]) -> list[list[dict[str, Any]]]:
+    """Pair only 13CO/C18O products of the same physical lower IF."""
+    pairs: dict[str, dict[str, dict[str, Any]]] = {}
+    for plan in plans:
+        if plan["group"].line_name in {"13CO(1-0)", "C18O(1-0)"}:
+            pairs.setdefault(plan["stream_name"], {})[plan["group"].line_name] = plan
+    jobs, done = [], set()
+    for plan in plans:
+        identity = (plan["group"].line_name, plan["stream_name"])
+        if identity in done:
+            continue
+        pair = pairs.get(plan["stream_name"], {})
+        job = ([pair["13CO(1-0)"], pair["C18O(1-0)"]]
+               if plan["group"].line_name in pair and len(pair) == 2 else [plan])
+        jobs.append(job)
+        done.update((item["group"].line_name, item["stream_name"]) for item in job)
+    return jobs
+
+
+def execute_conversion_jobs(
+    jobs: Sequence[list[dict[str, Any]]], *, conversion_workers: int,
+    run_job: Callable[[list[dict[str, Any]], ConversionProcessControl | None], str],
+    validate_job: Callable[[list[dict[str, Any]], str], None],
+) -> None:
+    """Run bounded subprocess jobs; validate in the parent before publication.
+
+    Only subprocess orchestration uses threads. Each shared-cache converter has
+    its own Python process. On any failure, reap every child before returning to
+    the caller's staging cleanup, including failure during parent validation.
+    """
+    workers = min(positive_conversion_workers(conversion_workers), len(jobs))
+    if workers <= 1:
+        for job in jobs:
+            validate_job(job, run_job(job, None))
+        return
+    control = ConversionProcessControl()
+    executor = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="sdfits")
+    pending: dict[Any, list[dict[str, Any]]] = {}
+    remaining = iter(jobs)
+
+    def fill() -> None:
+        while len(pending) < workers:
+            job = next(remaining, None)
+            if job is None:
+                break
+            pending[executor.submit(run_job, job, control)] = job
+
+    try:
+        fill()
+        while pending:
+            completed, _ = wait(pending, return_when=FIRST_COMPLETED)
+            # Surface conversion failures before doing parent-side validation.
+            results = [(pending[future], future.result()) for future in completed]
+            for future in completed:
+                pending.pop(future)
+            for job, log in results:
+                validate_job(job, log)
+            fill()
+    except BaseException:
+        control.cancel()
+        for future in pending:
+            future.cancel()
+        raise
+    finally:
+        executor.shutdown(wait=True, cancel_futures=True)
 
 
 def converter_site_sources(log_text: str) -> tuple[str, str, str] | None:
@@ -978,13 +1302,22 @@ def inspect_available_spectral_tables(
     environment: dict[str, str],
     command_prefix: Sequence[str] = (CONVERTER_EXECUTABLE,),
     progress: Callable[[str], None] | None = None,
+    raw_diagnostic_directory: Path | None = None,
+    config_path: Path | None = None,
+    selected_streams: Sequence[str] | None = None,
 ) -> dict[str, int]:
     """Return non-empty raw spectral table names and exact row counts."""
+    command = spectral_table_inspection_command(data_dir, command_prefix=command_prefix)
+    if raw_diagnostic_directory is not None:
+        from nanten2_raw_diagnostics import worker_command
+
+        if config_path is None:
+            raise ValueError("RAW診断の事前集計にはconfigが必要です。")
+        command = worker_command(command_prefix, raw=data_dir, config=config_path,
+                                 cache=raw_diagnostic_directory,
+                                 selected_streams=selected_streams)
     result = _run_spectral_table_inspection(
-        spectral_table_inspection_command(
-            data_dir,
-            command_prefix=command_prefix,
-        ),
+        command,
         working_directory=working_directory,
         environment=environment,
         progress=progress,
@@ -1966,7 +2299,13 @@ def convert_all(
     converter_runner: str = "auto",
     converter_command: str | None = None,
     converter_channel_mode: str = "full",
+    raw_diagnostic_directory: Path | None = None,
+    raw_diagnostic_callback: Callable[[Path], None] | None = None,
+    conversion_velocity_range_kms: Sequence[float] | None = None,
+    conversion_workers: int = 1,
 ) -> list[Path]:
+    conversion_workers = positive_conversion_workers(conversion_workers)
+    velocity_range = validated_conversion_velocity_range(conversion_velocity_range_kms)
     data_dir = data_dir.expanduser().resolve()
     working_directory = working_directory.resolve()
     config_path = resolve_converter_config_path(
@@ -2029,6 +2368,10 @@ def convert_all(
         environment=environment,
         command_prefix=command_prefix,
         progress=lambda message: print(f"[raw inspection] {message}", file=sys.stderr, flush=True),
+        **({"raw_diagnostic_directory": raw_diagnostic_directory,
+            "config_path": config_path,
+            "selected_streams": sorted(selected_streams) if selected_streams else None}
+           if raw_diagnostic_directory is not None else {}),
     )
     stream_table_bindings = load_stream_table_bindings(config_path)
     missing_streams = find_missing_streams(
@@ -2042,7 +2385,7 @@ def convert_all(
     )
     stream_channel_counts = (
         load_stream_channel_counts(config_path)
-        if converter_channel_mode == "full"
+        if converter_channel_mode == "full" or velocity_range is not None
         else load_configured_stream_channel_counts(config_path)
     )
     estimated_bytes, estimated_products = estimate_full_channel_conversion_bytes(
@@ -2060,10 +2403,21 @@ def convert_all(
             channel_mode=converter_channel_mode,
         )
 
+    if raw_diagnostic_callback is not None:
+        if raw_diagnostic_directory is None:
+            raise ValueError("RAW診断callbackには集計先が必要です。")
+        raw_diagnostic_callback(raw_diagnostic_directory)
+
+    effective_config = config_path
+    if velocity_range is not None:
+        effective_config = prepare_velocity_slice_config(config_path, output_directory, base_name)
+    effective_config_fingerprint = converter_config_fingerprint(effective_config)
+
     print(f"Revision : {CONVERTER_WRAPPER_REVISION}")
     print(f"Raw data : {data_dir}")
     print(f"Config   : {config_path}")
     print(f"Runner   : {' '.join(command_prefix)}")
+    print(f"Conversion workers: {conversion_workers}")
     print(f"Output   : {output_directory}")
     print(f"Telescope: {environment['TELESCOPE']}")
     print(
@@ -2072,7 +2426,10 @@ def convert_all(
         f"elev={NANTEN2_SITE_ELEV_M} m)"
     )
     print("RA/Dec   : converter config/default")
-    if converter_channel_mode == "full":
+    if velocity_range is not None:
+        print(f"Channels : LSRK {velocity_range[0]:g}..{velocity_range[1]:g} km/s plus edge guard")
+        print(f"Effective config: {effective_config}")
+    elif converter_channel_mode == "full":
         print("Channels : full [0, frequency_axis.nchan) via converter CLI")
     else:
         print("Channels : config channel_slice (explicit reduced-band mode)")
@@ -2082,6 +2439,7 @@ def convert_all(
 
     staged_products: list[tuple[Path, Path]] = []
     try:
+        plans = []
         for group in CONVERSION_GROUPS:
             for stream_name in group.stream_names:
                 if (
@@ -2101,40 +2459,83 @@ def convert_all(
                     f"{base_name}-{stream_name}{group.output_suffix}.fits"
                 )
                 staging_path = conversion_staging_path(output_path)
+                conversion_bounds = (
+                    padded_conversion_velocity_range(config_path, group, stream_name, velocity_range)
+                    if velocity_range is not None else None
+                )
                 command = build_converter_command(
                     data_dir=data_dir,
-                    config_path=config_path,
+                    config_path=effective_config,
                     stream_name=stream_name,
                     output_path=staging_path,
                     restfreq_ghz=group.restfreq_ghz,
                     command_prefix=command_prefix,
                     channel_slice=(
                         f"[0,{stream_channel_counts[stream_name]})"
-                        if converter_channel_mode == "full"
+                        if converter_channel_mode == "full" and velocity_range is None
                         else None
+                    ),
+                    vlsrk_kms_slice=(
+                        f"[{conversion_bounds[0]:.17g},{conversion_bounds[1]:.17g}]"
+                        if conversion_bounds is not None else None
                     ),
                 )
                 staged_products.append((staging_path, output_path))
 
-                print(
-                    f"Processing {stream_name} [{group.line_name}] ...",
-                    flush=True,
+                plans.append(dict(group=group, stream_name=stream_name,
+                                  staging_path=staging_path, output_path=output_path,
+                                  conversion_bounds=conversion_bounds, command=command))
+
+        def run_job(job: list[dict[str, Any]], control: ConversionProcessControl | None) -> str:
+            label = f"{job[0]['stream_name']} " + (
+                "13CO/C18O" if len(job) == 2 else job[0]["group"].line_name)
+            parallel_options = ({"process_control": control, "log_prefix": label}
+                                if control is not None else {})
+            started = time.monotonic()
+            if len(job) == 2:
+                print(f"Processing {job[0]['stream_name']} [13CO/C18O shared RAW] ...", flush=True)
+                converter_log = run_paired_converter_with_live_log(
+                    [item["command"] for item in job], command_prefix=command_prefix,
+                    data_dir=data_dir, config_path=effective_config,
+                    working_directory=working_directory, environment=environment,
+                    **parallel_options,
                 )
+            else:
+                item = job[0]
+                print(f"Processing {item['stream_name']} [{item['group'].line_name}] ...", flush=True)
                 converter_log = run_converter_with_live_log(
-                    command,
-                    working_directory=working_directory,
-                    environment=environment,
+                    item["command"], working_directory=working_directory, environment=environment,
+                    **parallel_options,
                 )
+            print(f"[conversion job] {label}: {time.monotonic() - started:.2f} s", flush=True)
+            return converter_log
+
+        def validate_job(job: list[dict[str, Any]], converter_log: str) -> None:
+            for item in job:
+                group = item["group"]
+                stream_name = item["stream_name"]
+                staging_path = item["staging_path"]
+                output_path = item["output_path"]
+                conversion_bounds = item["conversion_bounds"]
                 rebase_staged_converter_config_manifest(
                     staging_path=staging_path,
                     output_path=output_path,
                 )
+                expected_channels = stream_channel_counts[stream_name]
+                if conversion_bounds is not None:
+                    from astropy.io import fits
+
+                    with fits.open(staging_path, mode="readonly", memmap=True) as hdul:
+                        history = _history_from_hdul(hdul)
+                    expected_channels = slice_channel_count(
+                        history, stream_name, conversion_bounds, stream_channel_counts[stream_name]
+                    )
                 sdfits_history = inspect_converted_sdfits_coordinates(
                     staging_path,
                     stream_name=stream_name,
                     line_name=group.line_name,
                     expected_site=NANTEN2_SITE,
-                    expected_channel_count=stream_channel_counts[stream_name],
+                    expected_channel_count=expected_channels,
                 )
                 validate_converter_site_provenance(
                     converter_log,
@@ -2144,13 +2545,19 @@ def convert_all(
                 print(f"Validated staging: {staging_path.name}")
                 print("-----------------------------")
 
+        jobs = conversion_jobs(plans)
+        print(f"Conversion jobs: {len(jobs)}; maximum concurrent IFs: {min(conversion_workers, len(jobs))}", flush=True)
+        execute_conversion_jobs(jobs, conversion_workers=conversion_workers,
+                                run_job=run_job, validate_job=validate_job)
+
         if missing_streams:
             print("Skipped unavailable IFs: " + ", ".join(missing_streams))
 
         config_sha256_at_end = hashlib.sha256(
             config_path.read_bytes()
         ).hexdigest()
-        if config_sha256_at_end != config_sha256_at_start:
+        if (config_sha256_at_end != config_sha256_at_start
+                or converter_config_fingerprint(effective_config) != effective_config_fingerprint):
             raise RuntimeError(
                 "変換用spectrometer configがraw→SDFITS変換中に"
                 f"変更されました: {config_path}。staging SDFITSを公開せず、"
@@ -2202,6 +2609,9 @@ def convert_all(
 def main(argv: Sequence[str] | None = None) -> int:
     args = parse_args(argv)
     try:
+        velocity_range = validated_conversion_velocity_range(args.velocity_range)
+        if args.plan_only and velocity_range is not None:
+            raise ValueError("--plan-onlyでは--velocity-rangeを指定できません。")
         if args.plan_only:
             plan = build_conversion_plan(
                 args.data_dir,
@@ -2212,6 +2622,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 converter_command=args.converter_command,
                 converter_channel_mode=args.converter_channel_mode,
             )
+            plan["conversion_workers"] = args.conversion_workers
             print(json.dumps(plan, ensure_ascii=False, indent=2))
             return 0 if plan["ready"] else 2
         output_paths = convert_all(
@@ -2222,6 +2633,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             converter_runner=args.converter_runner,
             converter_command=args.converter_command,
             converter_channel_mode=args.converter_channel_mode,
+            **({"conversion_workers": args.conversion_workers} if args.conversion_workers != 1 else {}),
+            **({"conversion_velocity_range_kms": velocity_range} if velocity_range is not None else {}),
         )
     except (
         OSError,

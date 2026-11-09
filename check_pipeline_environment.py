@@ -15,13 +15,14 @@ import analyze_existing_sdfits_test as analyzer
 import nanten2_sdfits_converter as converter
 
 
-CHECK_REVISION = "2026-08-15-explicit-converter-command-v2"
+CHECK_REVISION = "2026-10-26-necstdb-raw-diagnostics-v3"
 REQUIRED_ANALYSIS_MODULES = (
     "numpy",
     "pandas",
     "astropy",
     "matplotlib",
     "sd_radio_spectral_fits",
+    "nanten2_raw_diagnostics",
 )
 
 

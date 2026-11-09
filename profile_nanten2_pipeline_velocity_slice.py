@@ -34,67 +34,10 @@ def validate_options(options: Any, bounds: Sequence[float]) -> None:
         raise ValueError("変換速度範囲は解析速度範囲より広く指定してください（チャンネル端・時刻補正の余白）。")
 
 
-def toml_value(value: Any) -> str:
-    """Lossless TOML inline values; only types returned by tomllib are accepted."""
-    if isinstance(value, str):
-        return json.dumps(value, ensure_ascii=False)
-    if isinstance(value, bool):
-        return "true" if value else "false"
-    if isinstance(value, (int, float)):
-        return repr(value)
-    if isinstance(value, (dt.datetime, dt.date, dt.time)):
-        return value.isoformat()
-    if isinstance(value, list):
-        return "[" + ", ".join(toml_value(item) for item in value) + "]"
-    if isinstance(value, dict):
-        return "{" + ", ".join(f"{json.dumps(key, ensure_ascii=False)} = {toml_value(item)}" for key, item in value.items()) + "}"
-    raise TypeError(f"未対応のTOML値: {type(value).__name__}")
-
-
-def config_without_channel_slices(source: bytes) -> tuple[str, list[str]]:
-    import tomllib  # The converter's spectrometer-config mode also requires Python 3.11+.
-    document = tomllib.loads(source.decode("utf-8-sig"))
-    removed = []
-
-    def remove(table: dict[str, Any], label: str) -> None:
-        for key in ("channel_slice", "channel_slice_spec"):
-            if key in table:
-                table.pop(key)
-                removed.append(f"{label}.{key}")
-
-    remove(document, "root")
-    remove(document.get("global", {}), "global")
-    for index, stream in enumerate(document.get("spectrometers", [])):
-        remove(stream, f"spectrometers[{index}]")
-        remove(stream.get("frequency_axis", {}), f"spectrometers[{index}].frequency_axis")
-    encoded = "\n".join(f"{json.dumps(key, ensure_ascii=False)} = {toml_value(value)}" for key, value in document.items()) + "\n"
-    parsed = tomllib.loads(encoded)
-    # Also handles TOML NaN and datetime values when checking the round trip.
-    canonical = lambda value: json.dumps(value, sort_keys=True, default=str, ensure_ascii=False)
-    if canonical(parsed) != canonical(document):
-        raise RuntimeError("速度切り出し用configの再変換で内容が変わりました。")
-    return encoded, removed
-
-
-def slice_channel_count(history: dict[str, str], stream: str, bounds: tuple[float, float], full_count: int) -> int:
-    label = history.get("vlsrk_kms_slice_cli", "")
-    match = re.fullmatch(r"\[\s*([^,]+),\s*([^\]]+)\]", label)
-    if match is None:
-        raise RuntimeError("変換後SDFITSに速度切り出しCLIの履歴がありません。")
-    actual = tuple(float(value) for value in match.groups())
-    if not all(math.isclose(left, right, rel_tol=0.0, abs_tol=1e-9) for left, right in zip(actual, bounds)):
-        raise RuntimeError("変換後SDFITSの速度切り出し範囲が指定と一致しません。")
-    records = [value for key, value in history.items()
-               if key.startswith("vlsrk_slice_") and value.startswith(f"stream={stream};")]
-    if len(records) != 1 or ";ref_mode=ON;" not in records[0]:
-        raise RuntimeError("最初のONを基準にした一意な速度切り出し履歴がありません。")
-    match = re.search(r";bounds=\(\s*(\d+),\s*(\d+)\);", records[0])
-    if match is None:
-        raise RuntimeError("速度切り出し履歴に元チャンネル範囲がありません。")
-    start, stop = map(int, match.groups())
-    if not 0 <= start < stop <= full_count:
-        raise RuntimeError("速度切り出し後のチャンネル範囲が不正です。")
-    return stop - start
+# Shared with the production converter; retain these names for benchmark callers.
+from nanten2_sdfits_converter import (
+    toml_value, config_without_channel_slices, slice_channel_count,
+)
 
 
 class VelocitySliceConversion:
@@ -132,7 +75,7 @@ class VelocitySliceConversion:
             "source_config_snapshot": str(self.snapshot), "effective_converter_config": str(self.effective),
             "removed_channel_slice_keys": removed,
             "capacity_estimate": "conservative full-channel upper bound",
-            "raw_diagnostic_band": "conversion-time velocity slice only",
+            "raw_diagnostic_band": "full necstdb band",
         }
         return [*arguments, "--converter-config", str(self.effective)]
 
@@ -146,6 +89,13 @@ class VelocitySliceConversion:
 
     def install(self) -> None:
         converter = self.converter
+        convert = converter.convert_all
+
+        @functools.wraps(convert)
+        def benchmark_conversion(*args: Any, **kwargs: Any) -> Any:
+            # This benchmark supplies an independent, wider conversion range.
+            kwargs.pop("conversion_velocity_range_kms", None)
+            return convert(*args, **kwargs)
         build = converter.build_converter_command
         signature = inspect.signature(build)
 
@@ -202,6 +152,7 @@ class VelocitySliceConversion:
             return [*analysis_args(*args, **kwargs), "--provenance-artifact", str(self.snapshot)]
 
         self.replace(converter, "build_converter_command", velocity_command)
+        self.replace(converter, "convert_all", benchmark_conversion)
         self.replace(converter, "inspect_converted_sdfits_coordinates", validate_slice)
         self.replace(self.pipeline, "write_conversion_run_manifest", write_velocity_manifest)
         self.replace(self.pipeline, "analysis_arguments", with_source_config)

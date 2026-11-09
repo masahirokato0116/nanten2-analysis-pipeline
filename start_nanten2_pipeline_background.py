@@ -179,7 +179,8 @@ def prepare_job(arguments: list[str], requested_job: Path | None) -> tuple[Path,
     options.data_dir, options.final_fits_dir = raw, final
     forwarded = pipeline.analysis_arguments(options)
     forwarded.extend(["--converter-config", str(config), "--converter-command", shlex.join(prefix),
-                      "--converter-channel-mode", options.converter_channel_mode])
+                      "--converter-channel-mode", options.converter_channel_mode,
+                      "--conversion-workers", str(options.conversion_workers)])
     manifest = final / "analysis_complete.json"
     # Preserve sys.executable's venv symlink, rather than resolving the base interpreter.
     request = {

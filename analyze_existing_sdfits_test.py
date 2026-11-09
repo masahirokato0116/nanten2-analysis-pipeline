@@ -39,7 +39,7 @@ DIAGNOSTIC_DIRECTORY: Final = TEST_DATA_DIRECTORY / "diagnostics"
 PROCESSED_DIRECTORY: Final = TEST_DATA_DIRECTORY / "processed_sdfits"
 FINAL_SDFITS_ROOT: Final = TEST_DATA_DIRECTORY / "final_sdfits"
 MAP_DIRECTORY: Final = TEST_DATA_DIRECTORY / "maps"
-PIPELINE_REVISION: Final = "2026-10-15-raw-tp-without-errorbars-v77"
+PIPELINE_REVISION: Final = "2026-10-26-necstdb-raw-diagnostics-v78"
 DIAGNOSTIC_PDF_DPI: Final = 150
 RAW_SINGLE_IF_FONT_SCALE: Final = 0.65
 RAW_TOTAL_POWER_TITLES: Final = {
@@ -187,6 +187,7 @@ class IfDiagnosticSeries:
     velocity_axis_kms: Any | None = None
     velocity_axis_label: str | None = None
     raw_total_counts: Any | None = None
+    raw_source: Mapping[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -5740,6 +5741,16 @@ def diagnostic_qc_record(
             f"診断QCに記録する元SDFITSを検査できません: {source_path}"
         ) from error
     before_by_channel = dict(diagnostic.spur_candidate_before_values)
+    raw_provenance = {}
+    if diagnostic.raw_source is not None:
+        identity = sdfits_input_identity(source_path)
+        if int(identity["row_count"]) != row_count:
+            raise RuntimeError(f"事前RAW診断と変換後SDFITSの行数が一致しません: {source_path}")
+        raw_provenance = {
+            "data_source": "necstdb",
+            "source_necstdb": dict(diagnostic.raw_source),
+            "source_sdfits_channel_count": int(identity["channel_count"]),
+        }
     final_on_spectrum = diagnostic.weighted_mean_spectra.get("ON")
     final_on_array = (
         None
@@ -5779,6 +5790,7 @@ def diagnostic_qc_record(
         "source_sdfits": str(source_path),
         "source_size_bytes": int(source_stat.st_size),
         "source_mtime_ns": int(source_stat.st_mtime_ns),
+        **raw_provenance,
         "row_count": row_count,
         "channel_count": channel_count,
         "flagged_row_count": int(diagnostic.flagged_row_count),
@@ -7795,6 +7807,8 @@ def create_cross_if_candidate_channel_figures(
         for product, _ in entries
         if product.stream_name != "COMBINED"
     }
+    diagnostics = {(p.line_name, p.stream_name): diagnostic
+                   for entries in entries_by_line.values() for p, diagnostic in entries}
     grouped: dict[tuple[str, str, int], dict[str, Any]] = {}
     for candidate in comparison.get("candidates") or ():
         reasons = set(candidate.get("candidate_reasons") or ())
@@ -7828,6 +7842,14 @@ def create_cross_if_candidate_channel_figures(
                 f"IF比較候補の入力SDFITSを再取得できません: {product_key}"
             ) from error
         scantable = read_diagnostic_scantable(product.path)
+        diagnostic = diagnostics[product_key]
+        if (diagnostic.raw_source is not None
+                and len(diagnostic.channel) != scantable.data.shape[1]):
+            comparison.setdefault("candidate_channel_trace_omissions", []).append({
+                "line_name": product.line_name, "stream_name": product.stream_name,
+                "reason": "full-band raw channel traces unavailable in reduced-band SDFITS",
+            })
+            continue
         for key in sorted(keys, key=lambda item: item[2]):
             traces.append(
                 (
@@ -8091,12 +8113,17 @@ def save_if_diagnostic_plots(
     observation_name: str,
     *,
     stage: str = "processed",
+    precomputed_diagnostics: Mapping[tuple[str, str], IfDiagnosticSeries] | None = None,
+    main_plots_only: bool = False,
+    reuse_main_plots: bool = False,
 ) -> tuple[Path, list[Path], Path]:
     """Save per-IF PNGs, plot PDFs, a review companion, and QC JSON.
 
     Return the median PDF for raw stages; its mean companion has a fixed name
     from total_power_statistic_pdf_path. Both stages move tables to the
-    separate PDF named by reference_time_auxiliary_path.
+    separate PDF named by reference_time_auxiliary_path. Precomputed raw
+    statistics bypass the SDFITS reader. main_plots_only runs before conversion;
+    reuse_main_plots completes QC and auxiliary review without redrawing them.
     """
     try:
         import matplotlib.pyplot as plt
@@ -8122,7 +8149,17 @@ def save_if_diagnostic_plots(
         list[tuple[ConversionProduct, IfDiagnosticSeries]],
     ] = {}
 
+    if (main_plots_only or reuse_main_plots) and precomputed_diagnostics is None:
+        raise ValueError("事前描画・再利用にはRAW集計値が必要です。")
     for product in products:
+        if precomputed_diagnostics is not None:
+            key = (product.line_name, product.stream_name)
+            if key not in precomputed_diagnostics:
+                raise RuntimeError(f"事前RAW診断の集計値がありません: {key}")
+            entries_by_line.setdefault(product.line_name, []).append(
+                (product, precomputed_diagnostics[key])
+            )
+            continue
         print(
             f"Plotting {stage} {product.stream_name} "
             f"[{product.line_name}] ...",
@@ -8177,36 +8214,33 @@ def save_if_diagnostic_plots(
                 else (("combined", "diagnostics", "median"),)
             )
             for panel, suffix, statistic in panels:
-                figure = create_if_diagnostic_figure(
-                    product, diagnostic, normalize_total_power=is_raw_stage,
-                    stage=normalized_stage, panel=panel, total_power_statistic=statistic,
-                )
                 png_path = output_directory / (
                     f"{observation_name}-{normalized_stage}-{line_label}-"
                     f"{product.stream_name}-{suffix}.png"
                 )
-                try:
-                    figure.savefig(png_path, dpi=160)
-                finally:
-                    plt.close(figure)
+                if reuse_main_plots:
+                    if not png_path.is_file():
+                        raise FileNotFoundError(f"事前RAW診断PNGがありません: {png_path}")
+                else:
+                    figure = create_if_diagnostic_figure(
+                        product, diagnostic, normalize_total_power=is_raw_stage,
+                        stage=normalized_stage, panel=panel, total_power_statistic=statistic,
+                    )
+                    try:
+                        figure.savefig(png_path, dpi=160)
+                    finally:
+                        plt.close(figure)
                 png_paths.append(png_path)
-                print(f"Saved: {png_path}")
+                print(f"{'Reusing' if reuse_main_plots else 'Saved'}: {png_path}")
 
-    cross_if_comparison = build_cross_if_diagnostic_comparison(
-        entries_by_line,
-        stage=normalized_stage,
-    )
-    auxiliary_path = reference_time_auxiliary_path(pdf_path)
-    with PdfPages(auxiliary_path) as auxiliary_pdf:
-        write_diagnostic_review_pages(
-            auxiliary_pdf, cross_if_comparison, entries_by_line,
-            stage=normalized_stage, plt=plt,
-        )
-    print(f"Saved auxiliary diagnostic: {auxiliary_path}")
     statistics = tuple(RAW_TOTAL_POWER_STATISTICS_LABELS) if is_raw_stage else ("median",)
     for statistic in statistics:
         statistic_pdf = (total_power_statistic_pdf_path(pdf_path, statistic)
                          if is_raw_stage else pdf_path)
+        if reuse_main_plots:
+            if not statistic_pdf.is_file():
+                raise FileNotFoundError(f"事前RAW診断PDFがありません: {statistic_pdf}")
+            continue
         with PdfPages(statistic_pdf) as pdf:
             for entries in plot_groups.values():
                 panels = (
@@ -8227,6 +8261,22 @@ def save_if_diagnostic_plots(
                             plt.close(summary)
         print(f"Saved: {statistic_pdf}")
 
+    if main_plots_only:
+        return pdf_path, png_paths, output_directory / (
+            f"{observation_name}-{normalized_stage}-diagnostic-qc.json"
+        )
+
+    cross_if_comparison = build_cross_if_diagnostic_comparison(
+        entries_by_line,
+        stage=normalized_stage,
+    )
+    auxiliary_path = reference_time_auxiliary_path(pdf_path)
+    with PdfPages(auxiliary_path) as auxiliary_pdf:
+        write_diagnostic_review_pages(
+            auxiliary_pdf, cross_if_comparison, entries_by_line,
+            stage=normalized_stage, plt=plt,
+        )
+    print(f"Saved auxiliary diagnostic: {auxiliary_path}")
     qc_json_path = write_diagnostic_qc_json(
         entries_by_line=entries_by_line,
         output_directory=output_directory,
@@ -9606,6 +9656,19 @@ def validate_diagnostic_qc_product_provenance(
             source_mtime_ns = int(record["source_mtime_ns"])
             row_count = int(record["row_count"])
             channel_count = int(record["channel_count"])
+            if record.get("data_source") == "necstdb":
+                import nanten2_sdfits_converter as raw_converter
+
+                source = record["source_necstdb"]
+                raw_path = Path(source["raw_data_directory"])
+                config = source["converter_config"]
+                if (raw_converter.raw_dataset_inventory(raw_path) != source["raw_dataset_inventory"]
+                        or raw_converter.converter_config_fingerprint(Path(config["path"])) != config):
+                    raise RuntimeError("事前RAW診断後にrawまたはconfigが変更されました。")
+                linked_channels = int(record["source_sdfits_channel_count"])
+                if not 0 < linked_channels <= channel_count:
+                    raise RuntimeError("事前RAW診断とSDFITSのchannel数が不正です。")
+                channel_count = linked_channels
         except (KeyError, TypeError, ValueError) as error:
             raise RuntimeError(
                 f"{label}の診断QC products[{index}]のprovenanceが"
@@ -10652,7 +10715,11 @@ def publish_completed_sdfits(
     return destination / "analysis_complete.json", backup
 
 
-def main(argv: Sequence[str] | None = None) -> int:
+def main(
+    argv: Sequence[str] | None = None,
+    *,
+    raw_diagnostic_cache: Path | None = None,
+) -> int:
     args = parse_args(argv)
     data_dir = args.data_dir.expanduser().resolve()
     working_directory = Path.cwd()
@@ -10700,6 +10767,18 @@ def main(argv: Sequence[str] | None = None) -> int:
             working_directory=working_directory,
             overwrite=args.overwrite_final_fits,
         )
+        raw_diagnostic_options = {}
+        if raw_diagnostic_cache is not None:
+            from nanten2_raw_diagnostics import load_diagnostics
+
+            _, raw_series = load_diagnostics(
+                raw_diagnostic_cache, data_dir=data_dir,
+                working_directory=working_directory,
+                selected_streams=args.stream_names,
+            )
+            if set(raw_series) != {(p.line_name, p.stream_name) for p in products}:
+                raise RuntimeError("事前RAW診断と今回のSDFITS集合が一致しません。")
+            raw_diagnostic_options = dict(precomputed_diagnostics=raw_series, reuse_main_plots=True)
         (
             raw_diagnostic_pdf,
             raw_diagnostic_png_paths,
@@ -10712,6 +10791,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 ),
                 observation_name=observation_name,
                 stage="raw-precalibration",
+                **raw_diagnostic_options,
             )
         )
         raw_diagnostic_range_pdf = None

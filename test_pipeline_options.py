@@ -1999,7 +1999,7 @@ class PipelineOptionTests(unittest.TestCase):
             )
             document = json.loads(manifest_path.read_text(encoding="utf-8"))
             self.assertEqual(document["status"], "conversion_complete")
-            self.assertEqual(document["schema_version"], 8)
+            self.assertEqual(document["schema_version"], 9)
             self.assertEqual(document["converter_runner"], "auto")
             self.assertIsNone(document["converter_command"])
             self.assertEqual(document["converter_channel_mode"], "full")
@@ -3427,6 +3427,8 @@ nchan = 32
                 converter_runner="auto",
                 converter_command=None,
                 converter_channel_mode="full",
+                raw_diagnostic_directory=mock.ANY,
+                raw_diagnostic_callback=mock.ANY,
             )
             analyzer_arguments = analyze.call_args.args[0]
             reparsed = analyzer.parse_args(analyzer_arguments)

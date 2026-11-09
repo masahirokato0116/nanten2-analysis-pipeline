@@ -247,7 +247,8 @@ def _validate_qc_binding(
             int(record["source_size_bytes"]),
             int(record["source_mtime_ns"]),
             int(record["row_count"]),
-            int(record["channel_count"]),
+            int(record["source_sdfits_channel_count"]
+                if record.get("data_source") == "necstdb" else record["channel_count"]),
         )
 
     try:

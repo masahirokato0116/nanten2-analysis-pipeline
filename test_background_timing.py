@@ -28,7 +28,7 @@ class BackgroundTimingTests(unittest.TestCase):
     def test_detached_command_full_channels_log_and_pid(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            args = self.arguments(root)
+            args = self.arguments(root, "--conversion-workers", "2")
             with patch.object(background.subprocess, "Popen", return_value=SimpleNamespace(pid=4400)) as launch, \
                  contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(background.main(args), 0)
@@ -38,6 +38,7 @@ class BackgroundTimingTests(unittest.TestCase):
             self.assertIsNone(options.stream_names)
             self.assertFalse(options.skip_conversion)
             self.assertEqual(options.velocity_range, [-100, 120])
+            self.assertEqual(options.conversion_workers, 2)
             self.assertTrue(launch.call_args.kwargs["start_new_session"])
             self.assertEqual(launch.call_args.kwargs["stdin"], subprocess.DEVNULL)
             self.assertEqual(launch.call_args.kwargs["stderr"], subprocess.STDOUT)
@@ -48,6 +49,7 @@ class BackgroundTimingTests(unittest.TestCase):
             record = json.loads((root / "job/launch.json").read_text())
             self.assertEqual(record["status"], "launched")
             self.assertEqual(record["process_group_id"], 4400)
+            self.assertEqual(record["conversion_workers"], 2)
 
     def test_real_worker_has_own_session_closed_stdin_and_log_output(self):
         with tempfile.TemporaryDirectory() as directory:

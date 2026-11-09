@@ -157,6 +157,16 @@ def fake_pipeline(outcome=0):
 
 
 class EntryPointTests(unittest.TestCase):
+    def test_parallel_conversion_count_is_forwarded_and_recorded(self):
+        with tempfile.TemporaryDirectory() as directory:
+            code, output, calls, _ = self.run_fake(directory, extra=("--conversion-workers", "2"))
+            self.assertEqual(code, 0)
+            self.assertEqual(pipeline_code.parse_args(calls[0][0]).conversion_workers, 2)
+            report = json.loads((output / "timing.json").read_text())
+            self.assertEqual(report["conversion_workers"], 2)
+            self.assertAlmostEqual(sum(report["phase_seconds"].values()), report["total_seconds"])
+            self.assertIn("Conversion workers: 2", (output / "timing-summary.txt").read_text())
+
     def run_fake(self, directory, outcome=0, *, extra=(), output=None, run=None):
         directory = Path(directory)
         output = output or directory / "timing"

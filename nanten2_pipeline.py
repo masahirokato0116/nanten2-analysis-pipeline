@@ -2,9 +2,10 @@
 """Run the NANTEN2 raw-to-quick-look workflow from one command.
 
 The converter and analyzer remain importable as separate short-cycle test
-entry points.  This file is the operational entry point: it converts every
-available selected IF with all configured frequency-axis channels, then invokes the
-same tested SDFITS analysis implementation used by the standalone analyzer.
+entry points. During IF inspection, raw diagnostics are collected from necstdb
+and plotted before conversion. This entry point then converts every selected IF
+and invokes the same SDFITS analysis used by the standalone analyzer, reusing
+the raw plots and statistics.
 """
 
 from __future__ import annotations
@@ -17,6 +18,8 @@ import math
 import os
 import subprocess
 import sys
+import tempfile
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Sequence
 
@@ -24,13 +27,14 @@ import analyze_existing_sdfits_test as analyzer
 import nanten2_sdfits_converter as converter
 
 
-PIPELINE_ENTRY_REVISION = "2026-10-15-raw-tp-without-errorbars-v46"
-CONVERSION_RUN_SCHEMA_VERSION = 8
+PIPELINE_ENTRY_REVISION = "2026-10-26-parallel-if-conversion-v50"
+CONVERSION_RUN_SCHEMA_VERSION = 9
 SUPPORTED_CONVERSION_RUN_SCHEMAS = (
     4,
     5,
     6,
     7,
+    8,
     CONVERSION_RUN_SCHEMA_VERSION,
 )
 
@@ -139,6 +143,10 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--conversion-workers", type=converter.positive_conversion_workers, default=1,
+        help="SDFITS変換を同時実行するIF数（既定: 1）。同一IFの13CO/C18Oは1枠で共有変換。",
+    )
+    parser.add_argument(
         "--converter-command",
         default=None,
         help=(
@@ -175,7 +183,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         type=float,
         metavar=("MIN_KMS", "MAX_KMS"),
         default=None,
-        help="手動のLSRK解析速度範囲[km/s]。省略時は自動。",
+        help="手動のLSRK速度範囲[km/s]。指定時はSDFITS変換もこの帯域（端の余白付き）に限定。省略時は全帯域変換後に自動決定。",
     )
     raw_diagnostic_range_group = parser.add_mutually_exclusive_group()
     raw_diagnostic_range_group.add_argument(
@@ -351,6 +359,12 @@ def write_conversion_run_manifest(
     )
     generated_at = dt.datetime.now(dt.timezone.utc)
     products = []
+    spectral_policy = {"mode": args.converter_channel_mode,
+                       "full_mode_channel_slice": "[0, frequency_axis.nchan)"}
+    requested_velocity = converter.validated_conversion_velocity_range(getattr(args, "velocity_range", None))
+    if requested_velocity is not None and args.converter_channel_mode in {"full", "config"}:
+        spectral_policy.update(mode="velocity", velocity_range_kms=list(requested_velocity),
+                               reference="first ON per stream", edge_guard="2 native channels + 4 output channels")
     for path in output_paths:
         resolved = path.expanduser().resolve()
         if not resolved.is_file():
@@ -377,6 +391,15 @@ def write_conversion_run_manifest(
             raise RuntimeError(
                 f"変換完了SDFITSの行数が0です: {resolved}"
             )
+        velocity_policy = None
+        if spectral_policy["mode"] == "velocity":
+            velocity_policy = converter.velocity_slice_product_policy(
+                resolved, config_path=converter.resolve_converter_config_path(
+                    args.converter_config, working_directory=working_directory),
+                line_name=line_name, stream_name=stream_name, requested=requested_velocity,
+            )
+            if velocity_policy["output_channel_count"] != int(identity["channel_count"]):
+                raise RuntimeError(f"速度切り出し履歴とDATA channel数が一致しません: {resolved}")
         products.append(
             {
                 "line_name": line_name,
@@ -398,6 +421,7 @@ def write_conversion_run_manifest(
                 "converter_config_manifest": (
                     converter_output_config_manifest_record(resolved)
                 ),
+                **({"velocity_slice": velocity_policy} if velocity_policy is not None else {}),
             }
         )
     document = {
@@ -408,11 +432,10 @@ def write_conversion_run_manifest(
         "converter_revision": converter.CONVERTER_WRAPPER_REVISION,
         "converter_runner": args.converter_runner,
         "converter_command": getattr(args, "converter_command", None),
-        "converter_channel_mode": args.converter_channel_mode,
-        "conversion_spectral_policy": {
-            "mode": args.converter_channel_mode,
-            "full_mode_channel_slice": "[0, frequency_axis.nchan)",
-        },
+        "conversion_execution_policy": "share lower-IF RAW reads and identical common calculations",
+        "conversion_workers": getattr(args, "conversion_workers", 1),
+        "converter_channel_mode": spectral_policy["mode"],
+        "conversion_spectral_policy": spectral_policy,
         "raw_data_directory": str(args.data_dir.expanduser().resolve()),
         "raw_dataset_inventory": raw_dataset_inventory(args.data_dir),
         "converter_config": converter_config_fingerprint(
@@ -496,12 +519,12 @@ def load_conversion_run_manifest(
         )
     if schema_version >= 6:
         manifest_channel_mode = document.get("converter_channel_mode")
-        if manifest_channel_mode not in {"full", "config"}:
+        if manifest_channel_mode not in {"full", "config", "velocity"}:
             raise RuntimeError(
                 "変換run manifestのconverter_channel_modeが不正です: "
                 f"{manifest_channel_mode!r}"
             )
-        if manifest_channel_mode != args.converter_channel_mode:
+        if manifest_channel_mode != "velocity" and manifest_channel_mode != args.converter_channel_mode:
             raise RuntimeError(
                 "変換run manifestのspectral channel modeが今回指定と"
                 f"一致しません: manifest={manifest_channel_mode!r}, "
@@ -517,6 +540,11 @@ def load_conversion_run_manifest(
             raise RuntimeError(
                 "変換run manifestのconversion_spectral_policyが不正です。"
             )
+        if manifest_channel_mode == "velocity":
+            requested = converter.validated_conversion_velocity_range(getattr(args, "velocity_range", None))
+            if (schema_version < 9 or requested is None
+                    or spectral_policy.get("velocity_range_kms") != list(requested)):
+                raise RuntimeError("速度切り出しSDFITSの再利用には、変換時と同じ--velocity-rangeが必要です。")
     expected_raw = args.data_dir.expanduser().resolve()
     try:
         manifest_raw = Path(str(document["raw_data_directory"])).expanduser().resolve()
@@ -808,6 +836,15 @@ def load_conversion_run_manifest(
         )
         current_rows = int(current_identity["row_count"])
         current_channel_count = int(current_identity["channel_count"])
+        if document.get("converter_channel_mode") == "velocity":
+            current_slice = converter.velocity_slice_product_policy(
+                output_path, config_path=Path(current_config["path"]),
+                line_name=expected_line_name, stream_name=expected_stream_name,
+                requested=converter.validated_conversion_velocity_range(args.velocity_range),
+            )
+            if (current_slice != record.get("velocity_slice")
+                    or current_slice["output_channel_count"] != current_channel_count):
+                raise RuntimeError(f"速度切り出し履歴が変換run manifestと一致しません: {output_path}")
         if current_rows <= 0:
             raise RuntimeError(
                 f"変換済みSDFITSの行数が0です: {output_path}"
@@ -857,8 +894,12 @@ def load_conversion_run_manifest(
     return tuple(output_paths)
 
 
-def main(argv: Sequence[str] | None = None) -> int:
-    args = parse_args(argv)
+def _run(args: argparse.Namespace, resources: ExitStack) -> int:
+    try:
+        requested_velocity = converter.validated_conversion_velocity_range(args.velocity_range)
+    except ValueError as error:
+        print(f"Error: {error}", file=sys.stderr)
+        return 2
     if args.allow_unmanifested_sdfits and not args.skip_conversion:
         print(
             "Error: --allow-unmanifested-sdfitsは--skip-conversionと"
@@ -924,6 +965,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             print("\nInterrupted.", file=sys.stderr)
             return 130
         plan["pipeline_entry_revision"] = PIPELINE_ENTRY_REVISION
+        plan["conversion_workers"] = args.conversion_workers
         print(json.dumps(plan, ensure_ascii=False, indent=2))
         return 0 if plan["ready"] else 2
     print(
@@ -934,8 +976,32 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     converted_paths: list[Path] | None = None
     used_conversion_manifest: Path | None = None
+    raw_cache: Path | None = None
+
+    def render_raw_diagnostics(cache: Path) -> None:
+        from nanten2_raw_diagnostics import load_diagnostics
+
+        products, series = load_diagnostics(
+            cache, data_dir=args.data_dir.expanduser().resolve(),
+            working_directory=Path.cwd(), selected_streams=args.stream_names,
+        )
+        print("Saving full-band RAW bandpass/TP from necstdb ...", flush=True)
+        analyzer.save_if_diagnostic_plots(
+            products, Path.cwd() / analyzer.DIAGNOSTIC_DIRECTORY,
+            args.data_dir.expanduser().resolve().name, stage="raw-precalibration",
+            precomputed_diagnostics=series, main_plots_only=True,
+        )
+
     if not args.skip_conversion:
         try:
+            raw_options = {}
+            if not args.coordinate_qc_only:
+                raw_cache = Path(resources.enter_context(
+                    tempfile.TemporaryDirectory(prefix="nanten2-raw-diagnostics-")
+                )) / "inspection"
+
+                raw_options = dict(raw_diagnostic_directory=raw_cache,
+                                   raw_diagnostic_callback=render_raw_diagnostics)
             converted_paths = converter.convert_all(
                 args.data_dir,
                 Path.cwd(),
@@ -944,6 +1010,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 converter_runner=args.converter_runner,
                 converter_command=args.converter_command,
                 converter_channel_mode=args.converter_channel_mode,
+                **({"conversion_workers": args.conversion_workers} if args.conversion_workers != 1 else {}),
+                **raw_options,
+                **({"conversion_velocity_range_kms": requested_velocity} if requested_velocity is not None else {}),
             )
             if not converted_paths:
                 raise RuntimeError(
@@ -988,6 +1057,28 @@ def main(argv: Sequence[str] | None = None) -> int:
                         working_directory=Path.cwd(),
                     )
                 )
+                manifest = (json.loads(conversion_run_manifest_path(
+                    args=args, working_directory=Path.cwd()).read_text(encoding="utf-8"))
+                    if requested_velocity is not None else {})
+                if manifest.get("converter_channel_mode") == "velocity" and not args.coordinate_qc_only:
+                    # Cropped SDFITS cannot reproduce full-band raw diagnostics.
+                    # Recollect them directly, without repeating FITS conversion.
+                    raw_cache = Path(resources.enter_context(tempfile.TemporaryDirectory(
+                        prefix="nanten2-raw-diagnostics-"))) / "inspection"
+                    config = converter.resolve_converter_config_path(
+                        args.converter_config, working_directory=Path.cwd())
+                    prefix = converter.resolve_converter_command_prefix(
+                        working_directory=Path.cwd(), runner=args.converter_runner,
+                        explicit_command=args.converter_command)
+                    environment = os.environ.copy()
+                    environment["TELESCOPE"] = "NANTEN2"
+                    converter.inspect_available_spectral_tables(
+                        args.data_dir.expanduser().resolve(), Path.cwd(), environment,
+                        command_prefix=prefix, raw_diagnostic_directory=raw_cache,
+                        config_path=config, selected_streams=args.stream_names,
+                        progress=lambda message: print(message, file=sys.stderr, flush=True),
+                    )
+                    render_raw_diagnostics(raw_cache)
             except (
                 FileNotFoundError,
                 RuntimeError,
@@ -1015,6 +1106,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                 ),
             ]
         )
+        if requested_velocity is not None:
+            effective_config = converter.velocity_slice_config_path(
+                converter.resolve_converter_config_path(args.converter_config, working_directory=Path.cwd()),
+                Path.cwd() / converter.OUTPUT_DIRECTORY, args.data_dir.expanduser().resolve().name,
+            )
+            if effective_config.is_file():
+                provenance_artifact_paths.append(effective_config.resolve())
         for converted_path in converted_paths or ():
             config_manifest_path = (
                 converter.converter_output_config_manifest_path(
@@ -1030,8 +1128,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             args,
             input_sdfits_paths=converted_paths,
             provenance_artifact_paths=provenance_artifact_paths,
-        )
+        ),
+        **({"raw_diagnostic_cache": raw_cache} if raw_cache is not None else {}),
     )
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    with ExitStack() as resources:
+        return _run(parse_args(argv), resources)
 
 
 if __name__ == "__main__":

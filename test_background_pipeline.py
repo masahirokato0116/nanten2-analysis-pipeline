@@ -89,7 +89,8 @@ print('VERIFIER_TEST', flush=True)
 """
         with tempfile.TemporaryDirectory(prefix="background job ") as directory:
             root = Path(directory)
-            job, process = self.launch(root, pipeline_code=worker, verification_code=verifier)
+            job, process = self.launch(root, pipeline_code=worker, verification_code=verifier,
+                                       extra=("--conversion-workers", "2"))
             result = self.wait_result(job)
             self.assertEqual(process.wait(timeout=5), 0)
             self.assertEqual(result["status"], "complete")
@@ -110,6 +111,7 @@ print('VERIFIER_TEST', flush=True)
             options = background.pipeline.parse_args(request["pipeline_command"][3:])
             self.assertIsNone(options.stream_names)
             self.assertEqual(options.converter_channel_mode, "full")
+            self.assertEqual(options.conversion_workers, 2)
             self.assertEqual(options.final_fits_dir, (job / "completed").resolve())
 
     def test_pipeline_failure_prevents_verification(self):

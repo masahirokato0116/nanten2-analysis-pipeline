@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterator, Sequence
 
 
-TIMING_REVISION = "2026-10-16-phase-only-v2"
+TIMING_REVISION = "2026-10-26-conversion-workers-v3"
 PHASE_LABELS = {
     "startup": "スクリプト読み込み・計測準備",
     "conversion": "raw→SDFITS変換・変換後検査",
@@ -226,7 +226,8 @@ def write_reports(output: Path, timings: Timings, metadata: dict[str, Any]) -> N
         writer.writerows(rows)
     lines = [f"Status: {metadata['status']} (exit {metadata['exit_code']})",
              f"Total: {total:.2f} s ({total / 60:.2f} min)",
-             f"Conversion: {metadata['conversion_mode']}", "",
+             f"Conversion: {metadata['conversion_mode']}",
+             f"Conversion workers: {metadata.get('conversion_workers', 1)}", "",
              "工程別の経過時間（全IF・全輝線を合算、親子工程の二重加算なし）"]
     lines.extend(f"{row['seconds']:10.2f} s ({row['percent']:5.1f}%)  {row['label']}" for row in rows)
     if metadata["missing_hooks"]:
@@ -314,7 +315,10 @@ def main(argv: Sequence[str] | None = None, *, velocity_slice: bool = False) -> 
                                  "pipeline_revision": pipeline.PIPELINE_ENTRY_REVISION,
                                  "analyzer_revision": pipeline.analyzer.PIPELINE_REVISION,
                                  "converter_revision": pipeline.converter.CONVERTER_WRAPPER_REVISION,
-                                 "conversion_mode": "velocity_slice" if velocity_slice else options.converter_channel_mode})
+                                 "conversion_workers": options.conversion_workers,
+                                 "conversion_mode": ("velocity_slice" if velocity_slice else
+                                                     "velocity" if options.velocity_range is not None else
+                                                     options.converter_channel_mode)})
                 if velocity_slice:
                     from profile_nanten2_pipeline_velocity_slice import VelocitySliceConversion
                     adapter = VelocitySliceConversion(pipeline, tuple(args.conversion_velocity_range), output)
