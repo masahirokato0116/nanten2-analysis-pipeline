@@ -27,7 +27,7 @@ import analyze_existing_sdfits_test as analyzer
 import nanten2_sdfits_converter as converter
 
 
-PIPELINE_ENTRY_REVISION = "2026-10-26-parallel-if-conversion-v50"
+PIPELINE_ENTRY_REVISION = "2026-12-22-selected-raw-v52"
 CONVERSION_RUN_SCHEMA_VERSION = 9
 SUPPORTED_CONVERSION_RUN_SCHEMAS = (
     4,
@@ -99,7 +99,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         action="append",
         default=None,
         help=(
-            "変換・解析するIF名（例: --stream 2LU）。複数回指定可能。"
+            "RAW検査・変換・解析するIF名（例: --stream 2LU）。複数回指定可能。"
             "省略時はrawにある全IFを処理します。"
         ),
     )
@@ -242,7 +242,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         dest="final_fits_dir",
         type=Path,
         default=None,
-        help="解析成功後の完成版SDFITS・診断・マップ公開先。",
+        help="完成版の保存先。省略時は実行場所の<観測名>_pipeline/に中間生成物(data_test/)と完成版(completed/)をまとめます。",
     )
     parser.add_argument(
         "--overwrite-final-fits",
@@ -907,6 +907,33 @@ def _run(args: argparse.Namespace, resources: ExitStack) -> int:
             file=sys.stderr,
         )
         return 2
+    # Keep all input paths and converter processes relative to the launch directory.
+    source = Path.cwd()
+    raw = args.data_dir.expanduser().resolve()
+    work = source
+    if args.final_fits_dir is None:
+        work = source / f"{raw.name}_pipeline"
+        # Older conversions may still live directly under the launch directory.
+        if args.skip_conversion and not work.exists() and (source / analyzer.OUTPUT_DIRECTORY).is_dir():
+            work = source
+        else:
+            if (work.is_symlink() or work.is_relative_to(raw) or raw.is_relative_to(work)
+                    or (work.exists() and not work.is_dir())):
+                print(f"Error: 出力先を利用できません: {work}", file=sys.stderr)
+                return 2
+            if not args.plan_only:
+                args.final_fits_dir = work / "completed"
+                if not args.coordinate_qc_only:
+                    try:
+                        analyzer.validate_final_sdfits_target(
+                            args.final_fits_dir, working_directory=work, overwrite=args.overwrite_final_fits,
+                        )
+                    except ValueError as error:
+                        print(f"Error: {error}", file=sys.stderr)
+                        return 2
+    args.converter_config = converter.resolve_converter_config_path(
+        args.converter_config, working_directory=source,
+    )
     if args.plan_only:
         incompatible_options: list[str] = []
         if args.skip_conversion:
@@ -946,7 +973,8 @@ def _run(args: argparse.Namespace, resources: ExitStack) -> int:
         try:
             plan = converter.build_conversion_plan(
                 args.data_dir,
-                Path.cwd(),
+                source,
+                output_root=work,
                 selected_stream_names=args.stream_names,
                 converter_config_path=args.converter_config,
                 converter_runner=args.converter_runner,
@@ -974,6 +1002,7 @@ def _run(args: argparse.Namespace, resources: ExitStack) -> int:
         f"converter: {converter.CONVERTER_WRAPPER_REVISION}",
         flush=True,
     )
+    print(f"Output root: {work}", flush=True)
     converted_paths: list[Path] | None = None
     used_conversion_manifest: Path | None = None
     raw_cache: Path | None = None
@@ -983,11 +1012,11 @@ def _run(args: argparse.Namespace, resources: ExitStack) -> int:
 
         products, series = load_diagnostics(
             cache, data_dir=args.data_dir.expanduser().resolve(),
-            working_directory=Path.cwd(), selected_streams=args.stream_names,
+            working_directory=work, selected_streams=args.stream_names,
         )
         print("Saving full-band RAW bandpass/TP from necstdb ...", flush=True)
         analyzer.save_if_diagnostic_plots(
-            products, Path.cwd() / analyzer.DIAGNOSTIC_DIRECTORY,
+            products, work / analyzer.DIAGNOSTIC_DIRECTORY,
             args.data_dir.expanduser().resolve().name, stage="raw-precalibration",
             precomputed_diagnostics=series, main_plots_only=True,
         )
@@ -1004,7 +1033,8 @@ def _run(args: argparse.Namespace, resources: ExitStack) -> int:
                                    raw_diagnostic_callback=render_raw_diagnostics)
             converted_paths = converter.convert_all(
                 args.data_dir,
-                Path.cwd(),
+                source,
+                output_root=work,
                 selected_stream_names=args.stream_names,
                 converter_config_path=args.converter_config,
                 converter_runner=args.converter_runner,
@@ -1021,7 +1051,7 @@ def _run(args: argparse.Namespace, resources: ExitStack) -> int:
             used_conversion_manifest = write_conversion_run_manifest(
                 args=args,
                 output_paths=converted_paths,
-                working_directory=Path.cwd(),
+                working_directory=work,
             )
         except (
             FileNotFoundError,
@@ -1054,11 +1084,11 @@ def _run(args: argparse.Namespace, resources: ExitStack) -> int:
                 converted_paths = list(
                     load_conversion_run_manifest(
                         args=args,
-                        working_directory=Path.cwd(),
+                        working_directory=work,
                     )
                 )
                 manifest = (json.loads(conversion_run_manifest_path(
-                    args=args, working_directory=Path.cwd()).read_text(encoding="utf-8"))
+                    args=args, working_directory=work).read_text(encoding="utf-8"))
                     if requested_velocity is not None else {})
                 if manifest.get("converter_channel_mode") == "velocity" and not args.coordinate_qc_only:
                     # Cropped SDFITS cannot reproduce full-band raw diagnostics.
@@ -1066,14 +1096,14 @@ def _run(args: argparse.Namespace, resources: ExitStack) -> int:
                     raw_cache = Path(resources.enter_context(tempfile.TemporaryDirectory(
                         prefix="nanten2-raw-diagnostics-"))) / "inspection"
                     config = converter.resolve_converter_config_path(
-                        args.converter_config, working_directory=Path.cwd())
+                        args.converter_config, working_directory=work)
                     prefix = converter.resolve_converter_command_prefix(
-                        working_directory=Path.cwd(), runner=args.converter_runner,
+                        working_directory=source, runner=args.converter_runner,
                         explicit_command=args.converter_command)
                     environment = os.environ.copy()
                     environment["TELESCOPE"] = "NANTEN2"
                     converter.inspect_available_spectral_tables(
-                        args.data_dir.expanduser().resolve(), Path.cwd(), environment,
+                        raw, source, environment,
                         command_prefix=prefix, raw_diagnostic_directory=raw_cache,
                         config_path=config, selected_streams=args.stream_names,
                         progress=lambda message: print(message, file=sys.stderr, flush=True),
@@ -1093,7 +1123,7 @@ def _run(args: argparse.Namespace, resources: ExitStack) -> int:
             )
             used_conversion_manifest = conversion_run_manifest_path(
                 args=args,
-                working_directory=Path.cwd(),
+                working_directory=work,
             )
     provenance_artifact_paths: list[Path] = []
     if used_conversion_manifest is not None:
@@ -1102,14 +1132,14 @@ def _run(args: argparse.Namespace, resources: ExitStack) -> int:
                 used_conversion_manifest,
                 converter.resolve_converter_config_path(
                     args.converter_config,
-                    working_directory=Path.cwd(),
+                    working_directory=work,
                 ),
             ]
         )
         if requested_velocity is not None:
             effective_config = converter.velocity_slice_config_path(
-                converter.resolve_converter_config_path(args.converter_config, working_directory=Path.cwd()),
-                Path.cwd() / converter.OUTPUT_DIRECTORY, args.data_dir.expanduser().resolve().name,
+                converter.resolve_converter_config_path(args.converter_config, working_directory=work),
+                work / converter.OUTPUT_DIRECTORY, args.data_dir.expanduser().resolve().name,
             )
             if effective_config.is_file():
                 provenance_artifact_paths.append(effective_config.resolve())
@@ -1129,6 +1159,7 @@ def _run(args: argparse.Namespace, resources: ExitStack) -> int:
             input_sdfits_paths=converted_paths,
             provenance_artifact_paths=provenance_artifact_paths,
         ),
+        working_directory=work,
         **({"raw_diagnostic_cache": raw_cache} if raw_cache is not None else {}),
     )
 

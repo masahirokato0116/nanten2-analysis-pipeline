@@ -311,6 +311,8 @@ def main(argv: Sequence[str] | None = None, *, velocity_slice: bool = False) -> 
                     arguments = prepare_arguments(pipeline, options, arguments, source)
                     run.mkdir(parents=True, exist_ok=True)
                     os.chdir(run)
+                if options.final_fits_dir is None and not options.plan_only:
+                    arguments = [*arguments, "--final-fits-dir", str(final)]
                 metadata.update({"working_directory": str(run), "pipeline_arguments": arguments,
                                  "pipeline_revision": pipeline.PIPELINE_ENTRY_REVISION,
                                  "analyzer_revision": pipeline.analyzer.PIPELINE_REVISION,

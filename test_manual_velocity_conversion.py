@@ -62,7 +62,7 @@ class ManualVelocityConversionTests(unittest.TestCase):
         config.write_text(CONFIG)
         return raw, config
 
-    def convert(self, root, raw, config, *, runner=None, channel_mode="full"):
+    def convert(self, root, raw, config, *, runner=None, channel_mode="full", output_root=None):
         commands, events = [], []
         def run(command, **kwargs):
             commands.append(command)
@@ -79,11 +79,23 @@ class ManualVelocityConversionTests(unittest.TestCase):
              patch.object(converter, "run_converter_with_live_log", side_effect=run), \
              patch.object(converter, "validate_converter_site_provenance"), \
              contextlib.redirect_stdout(io.StringIO()):
-            paths = converter.convert_all(raw, root, ["2LU"], config,
+            paths = converter.convert_all(raw, root, ["2LU"], config, output_root=output_root,
                 converter_channel_mode=channel_mode, conversion_velocity_range_kms=(-100, 120),
                 raw_diagnostic_directory=root / "raw-cache",
                 raw_diagnostic_callback=lambda cache: events.append("full raw plots"))
         return paths, commands, events
+
+    def test_observation_workspace_contains_fits_and_effective_config(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            raw, config = self.prepared(root)
+            work = root / "observation_pipeline"
+            paths, commands, _ = self.convert(root, raw, config, output_root=work)
+            effective = Path(commands[0][commands[0].index("--spectrometer-config") + 1])
+            self.assertEqual(paths[0].parent, work / converter.OUTPUT_DIRECTORY)
+            self.assertEqual(effective.parent, paths[0].parent)
+            self.assertTrue(paths[0].is_file())
+            self.assertFalse((root / converter.OUTPUT_DIRECTORY).exists())
 
     def test_sdfits_is_written_with_selected_channels_and_raw_plots_still_precede_conversion(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -208,7 +208,8 @@ def worker_command(command_prefix, *, raw, config, cache, selected_streams):
         command = [*interpreter, worker, "--converter-script", str(executable)]
         fixed = prefix[1:]
     return [*command, "--raw", str(raw), "--config", str(config),
-            "--cache", str(cache), "--selected-streams", json.dumps(selected_streams),
+            *(["--cache", str(cache)] if cache is not None else []),
+            "--selected-streams", json.dumps(selected_streams),
             "--converter-arguments", json.dumps(fixed)]
 
 
@@ -324,10 +325,12 @@ def aggregate_table(conv, arr, stream, runtime, options):
 
 
 def inspect_and_collect(conv, *, raw, config, cache, selected_streams, converter_arguments):
-    import numpy as np
+    """Inspect selected physical tables once. Without a cache only count rows."""
     import nanten2_sdfits_converter as wrapper
 
-    cache.mkdir(parents=True, exist_ok=False)
+    if cache is not None:
+        import numpy as np
+        cache.mkdir(parents=True, exist_ok=False)
     inventory = wrapper.raw_dataset_inventory(raw)
     config_record = wrapper.converter_config_fingerprint(config)
     options = conv.parse_args([*converter_arguments, "--spectrometer-config", str(config), str(raw)])
@@ -346,12 +349,15 @@ def inspect_and_collect(conv, *, raw, config, cache, selected_streams, converter
     streams = {}
     selected_streams = {str(name).upper() for name in selected_streams or ()}
     for stream in configuration["streams"]:
-        if selected_streams and stream.name not in selected_streams:
+        if selected_streams and stream.name.upper() not in selected_streams:
             continue
         table = conv._resolve_spec_table_name(naming["db_namespace"], naming["telescope"], stream)
         streams.setdefault(table, []).append(stream)
     db = conv.necstdb.opendb(str(raw))
     candidates, _ = conv._discover_spectral_time_tables_for_inspection(db)
+    if selected_streams:
+        # Discovery lists table names. Restrict reads before loading any spectra.
+        candidates = [item for item in candidates if str(item["table"]) in streams]
     report = {"candidate_tables": candidates, "streams": []}
     records = []
     for candidate in candidates:
@@ -361,9 +367,8 @@ def inspect_and_collect(conv, *, raw, config, cache, selected_streams, converter
         try:
             arr = conv._read_structured_array_tolerant(db, table)
             entry["nrow_total"] = int(len(arr))
-            for stream in streams.get(table, ()):
-                if not len(arr):
-                    continue
+            targets = streams.get(table, ()) if cache is not None and len(arr) else ()
+            for stream in targets:
                 arrays, metadata = aggregate_table(conv, arr, stream, runtime, options)
                 filename = f"stream-{len(records)}.npz"
                 np.savez(cache / filename, **arrays)
@@ -375,6 +380,8 @@ def inspect_and_collect(conv, *, raw, config, cache, selected_streams, converter
         report["streams"].append(entry)
     if wrapper.raw_dataset_inventory(raw) != inventory or wrapper.converter_config_fingerprint(config) != config_record:
         raise RuntimeError("RAW診断の集計中にrawまたはconfigが変更されました。")
+    if cache is None:
+        return report
     document = {"schema_version": 1, "source_kind": "necstdb",
                 "raw_data_directory": str(raw.resolve()), "raw_dataset_inventory": inventory,
                 "converter_config": config_record, "streams": records}
@@ -443,7 +450,7 @@ def main(argv=None):
     source.add_argument("--converter-entry")
     parser.add_argument("--raw", type=Path, required=True)
     parser.add_argument("--config", type=Path, required=True)
-    parser.add_argument("--cache", type=Path, required=True)
+    parser.add_argument("--cache", type=Path)
     parser.add_argument("--selected-streams", required=True)
     parser.add_argument("--converter-arguments", required=True)
     parser.add_argument("--convert-pair", type=Path)

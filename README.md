@@ -2,6 +2,49 @@
 
 このパイプラインは、詳細なサイエンス解析ではなく、NANTEN2観測直後の品質確認を目的とする。rawデータから利用可能なIFを検出し、SDFITS変換、Ta* 較正、ビーム相対応答補正、IF合成、ベースライン処理、診断図、OTF cube、moment-0/RMSマップを作る。
 
+## 正式版 v52（2026-12-22）
+
+統合入口は `2026-12-22-selected-raw-v52`、解析は v78、変換ラッパーは v28。
+安定版は `nanten2-pipeline`、試験版は `nanten2-pipeline-pre` で起動する。
+
+`--stream 2LU` を指定すると、RAW事前検査ではconfigから解決した2LUの物理テーブルだけを読み込む。
+複数の `--stream` に対応するテーブルも1つずつ読む。未指定なら従来の全候補検査を行う。
+指定されたIFの全帯域バンキャラ・TP集計、速度指定時のSDFITS切り出し、変換時の再読込みは従来どおり。
+`--plan-only`、座標検査、速度指定での既存SDFITSのRAW再診断でも指定IFを適用する。
+入力変更の検出用に観測全体のファイル名・サイズ・更新時刻は引き続き調べる。
+ログの「RAW検査対象IF」「RAW検査で読み込んだテーブル」で実際の対象を確認できる。
+[共通環境の構築](ACRUX_SHARED_SETUP.md) と [v52の検証・切り替え・復旧手順](ACRUX_V52_RELEASE.md) を参照。
+
+### 統合入口 v51 の出力先
+
+`nanten2-pipeline /mnt/data/orion-kl` を実行した場所に次の構成で保存する。
+入力や設定ファイルの相対パスは従来どおりコマンドの実行場所から解決する。
+
+```text
+orion-kl_pipeline/
+  data_test/
+    fits_data/
+    diagnostics/
+    processed_sdfits/
+    maps/
+  completed/
+    analysis_complete.json
+    reports/
+    diagnostics/
+    maps/
+    （完成版のSDFITS）
+```
+
+`--plan-only` は出力予定のパスを表示し、ディレクトリを作成しない。
+`completed/` が存在すると通常解析は変換前に停止する。別の条件で結果を残す場合は別の作業場所から起動する。
+`--overwrite-final-fits` は既存完成版を退避して置き換える。
+`--skip-conversion` は観測別フォルダから再利用し、同フォルダがなく旧形式の中間生成物がある場合は旧配置を使う。
+`--final-fits-dir`（別名 `--final-output-dir`）を明示した場合は従来どおり中間生成物は実行場所の
+`data_test/`、完成版は指定先に保存する。バックグラウンド・計測用の専用入口は従来の配置を維持する。
+
+v50 から更新する場合は `nanten2_pipeline.py`、`nanten2_sdfits_converter.py`、
+`analyze_existing_sdfits_test.py` を必ず一緒に更新する。計測時は `profile_nanten2_pipeline.py` も更新する。
+
 現在の改修箇所、検証結果、未着の実データは `DEVELOPMENT_STATUS.md` に記録する。
 Acruxで利用者ごとの専用仮想環境を作る手順は [ACRUX_ENVIRONMENT_SETUP.md](ACRUX_ENVIRONMENT_SETUP.md) を参照。
 Orion KLの全IFを試験するコマンドと確認項目は [V76_TEST.md](V76_TEST.md) を参照。
@@ -379,6 +422,10 @@ poetry run python nanten2_pipeline.py /path/to/necst-raw \
 ```
 
 ## 標準出力
+
+統合入口 v51 では、通常実行で出力指定を省略すると、実行場所に `<観測名>_pipeline/` を作る。
+以下の一覧の `data_test/` はその中にあり、完成版の `data_test/final_sdfits/<observation>/` は
+`<観測名>_pipeline/completed/` に読み替える。詳細は冒頭の出力例を参照。
 
 - `data_test/fits_data/`: 既定でconfigの `frequency_axis.nchan` 全channelを保持する変換直後SDFITS。削除しない。全対象のstaging検証と入力安定性確認が成功した後だけ完成名へ公開する。
 - `data_test/fits_data/*.fits.config_manifest.json`: formal converterが実際に解決した設定原本・取得元のmanifest。対応SDFITS HISTORY、変換run manifest、完成版provenanceから追跡する。

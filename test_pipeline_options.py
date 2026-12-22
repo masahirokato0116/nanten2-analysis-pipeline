@@ -3208,15 +3208,6 @@ nchan = 32
                 )
 
     def test_plan_progress_preserves_single_json_stdout(self) -> None:
-        inspection = {
-            "candidate_tables": [{"table": "observation-xffts-board1"}],
-            "streams": [{"table": "observation-xffts-board1", "nrow_total": 2}],
-        }
-        worker = (
-            "import json,sys; "
-            f"print('help' if '--help' in sys.argv else json.dumps({inspection!r}))"
-        )
-        prefix = shlex.join([sys.executable, "-c", worker])
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             raw = root / "observation"
@@ -3226,6 +3217,25 @@ nchan = 32
                 '[[spectrometers]]\nname="2LU"\ndb_stream_name="xffts-board1"\n'
                 '[spectrometers.frequency_axis]\nnchan=32\n',
             )
+            worker = root / "converter.py"
+            worker.write_text("""
+from types import SimpleNamespace
+def parse_args(argv): return SimpleNamespace()
+def load_spectrometer_config(path):
+    return {"streams": [SimpleNamespace(name="2LU"), SimpleNamespace(name="3LU")]}
+def _resolve_runtime_naming(*args, **kwargs):
+    return dict(db_namespace="", telescope="", spectral_time_source="", xffts_timestamp_scale="",
+                xffts_gps_suffix_means="", spectrometer_time_offset_sec=0)
+def _resolve_spec_table_name(namespace, telescope, stream):
+    return "observation-xffts-board" + ("1" if stream.name == "2LU" else "10")
+necstdb = SimpleNamespace(opendb=lambda path: None)
+def _discover_spectral_time_tables_for_inspection(db):
+    return [{"table": "observation-xffts-board10"}, {"table": "observation-xffts-board1"}], []
+def _read_structured_array_tolerant(db, table):
+    assert table == "observation-xffts-board1", table
+    return [1, 2]
+""")
+            prefix = shlex.join([sys.executable, str(worker)])
             stdout, stderr = io.StringIO(), io.StringIO()
             with (
                 mock.patch.object(unified.Path, "cwd", return_value=root),
@@ -3239,9 +3249,13 @@ nchan = 32
                 ])
             self.assertEqual(result, 0)
             plan = json.loads(stdout.getvalue())
+            self.assertEqual(plan["available_table_rows"], {"observation-xffts-board1": 2})
+            self.assertEqual(plan["missing_streams"], {})
             self.assertTrue(plan["ready"])
             self.assertFalse(plan["mutations_performed"])
             self.assertEqual(plan["product_count"], 1)
+            self.assertEqual(Path(plan["output_directory"]).resolve(), root.resolve() / "observation_pipeline" / unified.converter.OUTPUT_DIRECTORY)
+            self.assertFalse((root / "observation_pipeline").exists())
             self.assertFalse((root / unified.converter.OUTPUT_DIRECTORY).exists())
             self.assertIn("[plan +", stderr.getvalue())
             self.assertIn("PID=", stderr.getvalue())
@@ -3363,6 +3377,47 @@ nchan = 32
         self.assertEqual(result, 2)
         build_plan.assert_not_called()
 
+    def test_observation_output_collision_stops_before_conversion(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(unified.converter, "convert_all") as convert:
+            root = Path(tmp).resolve()
+            raw = root / "obs"
+            raw.mkdir()
+            work = root / "obs_pipeline"
+            (work / "completed").mkdir(parents=True)
+            with mock.patch.object(Path, "cwd", return_value=root), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(unified.main([str(raw)]), 2)
+                self.assertEqual(unified.main([str(root)]), 2)
+            convert.assert_not_called()
+
+    def test_explicit_final_dir_keeps_original_workspace(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            with (
+                mock.patch.object(Path, "cwd", return_value=root),
+                mock.patch.object(unified.converter, "convert_all", return_value=[root / "if.fits"]) as convert,
+                mock.patch.object(unified, "write_conversion_run_manifest", return_value=None),
+                mock.patch.object(analyzer, "main", return_value=0) as analyze,
+            ):
+                self.assertEqual(unified.main([str(root / "obs"), "--final-fits-dir", "custom"]), 0)
+            self.assertEqual(convert.call_args.kwargs["output_root"], root)
+            self.assertEqual(analyze.call_args.kwargs["working_directory"], root)
+            self.assertEqual(analyzer.parse_args(analyze.call_args.args[0]).final_fits_dir, Path("custom"))
+            self.assertFalse((root / "obs_pipeline").exists())
+
+    def test_skip_conversion_uses_observation_workspace(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            work = root / "obs_pipeline"
+            (work / analyzer.OUTPUT_DIRECTORY).mkdir(parents=True)
+            with (
+                mock.patch.object(Path, "cwd", return_value=root),
+                mock.patch.object(unified, "load_conversion_run_manifest", return_value=()) as load,
+                mock.patch.object(analyzer, "main", return_value=0) as analyze,
+            ):
+                self.assertEqual(unified.main([str(root / "obs"), "--skip-conversion"]), 0)
+            self.assertEqual(load.call_args.kwargs["working_directory"], work)
+            self.assertEqual(analyze.call_args.kwargs["working_directory"], work)
+
     def test_unified_run_preserves_converter_config_and_manifest_provenance(
         self,
     ) -> None:
@@ -3373,7 +3428,8 @@ nchan = 32
             config_path = root / "configs" / "august.conf"
             config_path.parent.mkdir()
             config_path.write_text("[spectrometer]\n", encoding="utf-8")
-            output_directory = root / analyzer.OUTPUT_DIRECTORY
+            work = root / "observation_pipeline"
+            output_directory = work / analyzer.OUTPUT_DIRECTORY
             output_directory.mkdir(parents=True)
             output_path = output_directory / "observation-1LU.fits"
             output_path.write_bytes(b"converted")
@@ -3422,8 +3478,9 @@ nchan = 32
             convert_all.assert_called_once_with(
                 raw,
                 root,
+                output_root=work,
                 selected_stream_names=["1LU"],
-                converter_config_path=config_path,
+                converter_config_path=config_path.resolve(),
                 converter_runner="auto",
                 converter_command=None,
                 converter_channel_mode="full",
@@ -3432,6 +3489,8 @@ nchan = 32
             )
             analyzer_arguments = analyze.call_args.args[0]
             reparsed = analyzer.parse_args(analyzer_arguments)
+            self.assertEqual(analyze.call_args.kwargs["working_directory"], work)
+            self.assertEqual(reparsed.final_fits_dir, work / "completed")
             self.assertEqual(reparsed.input_sdfits_paths, [output_path])
             self.assertEqual(
                 reparsed.provenance_artifact_paths,

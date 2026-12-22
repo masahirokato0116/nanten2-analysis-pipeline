@@ -1287,7 +1287,7 @@ def _run_spectral_table_inspection(
                     progress(
                         "raw IF検査の完了待ち: "
                         f"経過 {time.monotonic() - started:.0f} 秒, PID={process.pid}。"
-                        "全IFのrawスペクトル読込みには時間がかかる場合があります。"
+                        "対象IFのrawスペクトル読込みには時間がかかる場合があります。"
                     )
         except BaseException:
             process.kill()
@@ -1307,8 +1307,7 @@ def inspect_available_spectral_tables(
     selected_streams: Sequence[str] | None = None,
 ) -> dict[str, int]:
     """Return non-empty raw spectral table names and exact row counts."""
-    command = spectral_table_inspection_command(data_dir, command_prefix=command_prefix)
-    if raw_diagnostic_directory is not None:
+    if raw_diagnostic_directory is not None or selected_streams:
         from nanten2_raw_diagnostics import worker_command
 
         if config_path is None:
@@ -1316,6 +1315,10 @@ def inspect_available_spectral_tables(
         command = worker_command(command_prefix, raw=data_dir, config=config_path,
                                  cache=raw_diagnostic_directory,
                                  selected_streams=selected_streams)
+    else:
+        command = spectral_table_inspection_command(data_dir, command_prefix=command_prefix)
+    if progress and selected_streams:
+        progress("RAW検査対象IF: " + ", ".join(selected_streams))
     result = _run_spectral_table_inspection(
         command,
         working_directory=working_directory,
@@ -1353,6 +1356,9 @@ def inspect_available_spectral_tables(
         for item in report.get("candidate_tables", [])
         if isinstance(item, dict) and str(item.get("table", "")).strip()
     }
+    if selected_streams and not report.get("streams"):
+        raise RuntimeError("指定IFのRAWテーブルがありません。configと観測データを確認してください: "
+                           + ", ".join(selected_streams))
     if not candidate_tables:
         raise RuntimeError(
             "raw内にspectral tableが一つも見つかりません。"
@@ -1382,6 +1388,9 @@ def inspect_available_spectral_tables(
             "raw内のspectral tableにデータrowが一つもありません。"
             "rawデータディレクトリの指定を確認してください。"
         )
+    if progress and selected_streams:
+        progress("RAW検査で読み込んだテーブル: " + ", ".join(
+            str(item["table"]) for item in report["streams"] if isinstance(item, dict) and "table" in item))
     return available_tables
 
 
@@ -1825,6 +1834,7 @@ def find_missing_streams(
     command_prefix: Sequence[str] = (CONVERTER_EXECUTABLE,),
     available_table_rows: Mapping[str, int] | None = None,
     bindings: Mapping[str, str] | None = None,
+    selected_streams: set[str] | None = None,
 ) -> dict[str, str]:
     """config未定義またはrawにtableが無いstreamと理由を返す。"""
     if available_table_rows is None:
@@ -1833,6 +1843,8 @@ def find_missing_streams(
             working_directory=working_directory,
             environment=environment,
             command_prefix=command_prefix,
+            config_path=config_path,
+            selected_streams=sorted(selected_streams) if selected_streams else None,
         )
     if bindings is None:
         bindings = load_stream_table_bindings(config_path)
@@ -1846,6 +1858,8 @@ def find_missing_streams(
 
     unavailable: dict[str, str] = {}
     for name in target_streams:
+        if selected_streams and name not in selected_streams:
+            continue
         if name not in bindings:
             unavailable[name] = "選択したconfigにstream定義がありません"
         elif not _table_token_exists(bindings[name], available_table_rows):
@@ -2113,6 +2127,7 @@ def build_conversion_plan(
     converter_runner: str = "auto",
     converter_command: str | None = None,
     converter_channel_mode: str = "full",
+    output_root: Path | None = None,
 ) -> dict[str, object]:
     """Inspect one conversion request without creating outputs or converting."""
     started = time.monotonic()
@@ -2131,7 +2146,7 @@ def build_conversion_plan(
         converter_config_path,
         working_directory=working_directory,
     )
-    output_directory = working_directory / OUTPUT_DIRECTORY
+    output_directory = (output_root or working_directory) / OUTPUT_DIRECTORY
     if converter_channel_mode not in {"full", "config"}:
         raise ValueError(
             "converter_channel_modeは'full'または'config'で"
@@ -2183,6 +2198,8 @@ def build_conversion_plan(
         environment=environment,
         command_prefix=command_prefix,
         progress=report,
+        config_path=config_path,
+        selected_streams=sorted(selected_streams) if selected_streams else None,
     )
     report(f"raw IF検査が完了しました: {len(available_table_rows)} 個の有効テーブル。出力容量を計算します。")
     stream_table_bindings = load_stream_table_bindings(config_path)
@@ -2194,6 +2211,7 @@ def build_conversion_plan(
         command_prefix=command_prefix,
         available_table_rows=available_table_rows,
         bindings=stream_table_bindings,
+        selected_streams=selected_streams,
     )
     full_channel_counts = load_stream_channel_counts(config_path)
     output_channel_counts = (
@@ -2303,6 +2321,7 @@ def convert_all(
     raw_diagnostic_callback: Callable[[Path], None] | None = None,
     conversion_velocity_range_kms: Sequence[float] | None = None,
     conversion_workers: int = 1,
+    output_root: Path | None = None,
 ) -> list[Path]:
     conversion_workers = positive_conversion_workers(conversion_workers)
     velocity_range = validated_conversion_velocity_range(conversion_velocity_range_kms)
@@ -2312,7 +2331,7 @@ def convert_all(
         converter_config_path,
         working_directory=working_directory,
     )
-    output_directory = working_directory / OUTPUT_DIRECTORY
+    output_directory = (output_root or working_directory) / OUTPUT_DIRECTORY
 
     if converter_channel_mode not in {"full", "config"}:
         raise ValueError(
@@ -2368,10 +2387,9 @@ def convert_all(
         environment=environment,
         command_prefix=command_prefix,
         progress=lambda message: print(f"[raw inspection] {message}", file=sys.stderr, flush=True),
-        **({"raw_diagnostic_directory": raw_diagnostic_directory,
-            "config_path": config_path,
-            "selected_streams": sorted(selected_streams) if selected_streams else None}
-           if raw_diagnostic_directory is not None else {}),
+        raw_diagnostic_directory=raw_diagnostic_directory,
+        config_path=config_path,
+        selected_streams=sorted(selected_streams) if selected_streams else None,
     )
     stream_table_bindings = load_stream_table_bindings(config_path)
     missing_streams = find_missing_streams(
@@ -2382,6 +2400,7 @@ def convert_all(
         command_prefix=command_prefix,
         available_table_rows=available_table_rows,
         bindings=stream_table_bindings,
+        selected_streams=selected_streams,
     )
     stream_channel_counts = (
         load_stream_channel_counts(config_path)

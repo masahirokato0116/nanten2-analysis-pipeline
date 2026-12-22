@@ -187,7 +187,7 @@ class EntryPointTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             code, output, calls, forwarded = self.run_fake(directory)
             self.assertEqual(code, 0)
-            self.assertEqual(calls[0][0], forwarded)
+            self.assertEqual(calls[0][0], forwarded + ["--final-fits-dir", str(Path.cwd() / "data_test/final_sdfits/raw")])
             report = json.loads((output / "timing.json").read_text())
             self.assertEqual(report["analyzer_revision"], pipeline_code.analyzer.PIPELINE_REVISION)
             self.assertEqual(report["schema_version"], 2)

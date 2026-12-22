@@ -10719,10 +10719,11 @@ def main(
     argv: Sequence[str] | None = None,
     *,
     raw_diagnostic_cache: Path | None = None,
+    working_directory: Path | None = None,
 ) -> int:
     args = parse_args(argv)
     data_dir = args.data_dir.expanduser().resolve()
-    working_directory = Path.cwd()
+    working_directory = working_directory or Path.cwd()
     observation_name = data_dir.name
     final_sdfits_directory = resolve_final_sdfits_directory(
         args.final_fits_dir,
