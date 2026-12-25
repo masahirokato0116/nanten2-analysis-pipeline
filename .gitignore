@@ -21,3 +21,7 @@ __pycache__/
 .env
 .env.*
 !.env.example
+
+# 通常実行の観測別出力と中間生成物
+/*_pipeline/
+/data_test/
