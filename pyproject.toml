@@ -1,0 +1,13 @@
+[tool.poetry]
+package-mode = false
+
+[tool.poetry.dependencies]
+python = ">=3.11,<3.12"
+necstdb = { path = "vendor/necstdb" }
+sd-radio-spectral-fits = { git = "https://github.com/tonishi1290/sd-radio-spectral-fits.git", rev = "cd1b3cf1e598bd10b8d3f7919f32cccf3ee4e7fe" }
+sd-radio-spectral-fits-tools = { git = "https://github.com/tonishi1290/sd-radio-spectral-fits.git", rev = "cd1b3cf1e598bd10b8d3f7919f32cccf3ee4e7fe", subdirectory = "src/tools" }
+numpy = "2.4.4"
+pandas = "2.3.3"
+astropy = "7.2.0"
+scipy = "1.17.1"
+matplotlib = "3.10.9"

@@ -1,0 +1,25 @@
+[tool.poetry]
+name = "necstdb"
+version = "0.2.9"
+description = "Database for NECST."
+authors = ["Kaoru Nishikawa <k.nishikawa@a.phys.nagoya-u.ac.jp>"]
+license = "MIT"
+homepage = "https://github.com/ogawa-ros/necstdb"
+repository = "https://github.com/ogawa-ros/necstdb"
+classifiers=[
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: MacOS :: MacOS X",
+    "Programming Language :: Python",
+    "Programming Language :: Python :: 3",
+    "License :: OSI Approved :: MIT License",
+    "Topic :: Software Development :: Libraries :: Python Modules",
+]
+
+[tool.poetry.dependencies]
+python = "^3.6.1"
+numpy = ">=2,<3"
+pandas = ">=2.2.2,<3"
+
+[build-system]
+requires = ["poetry-core>=1.0.0"]
+build-backend = "poetry.core.masonry.api"
